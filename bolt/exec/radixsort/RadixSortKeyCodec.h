@@ -28,6 +28,10 @@
 #include "bolt/type/Type.h"
 #include "bolt/vector/ComplexVector.h"
 
+namespace bytedance::bolt::exec {
+class RadixDenseTopNRowNumber;
+} // namespace bytedance::bolt::exec
+
 namespace bytedance::bolt::exec::radixsort {
 class RadixSortRun;
 class RadixSortRunStorage;
@@ -88,6 +92,7 @@ struct RadixSortFloatingPointPlan {
 
 class RadixSortKeyCodec {
   friend class RadixSortRun;
+  friend class ::bytedance::bolt::exec::RadixDenseTopNRowNumber;
 
  public:
   static bool supportsEncodeDecode(const Type& type);

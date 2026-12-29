@@ -75,6 +75,11 @@ class DenseRow {
       uint8_t* base,
       folly::Range<const size_t*> offsets) const;
 
+  // Serialize every row directly into caller-provided scatter destination
+  // pointers `rowPtrs[r]`. `rowPtrs.size()` must equal numRows(); a null entry
+  // is permitted only when rowSizes()[r] == 0.
+  void serialize(folly::Range<uint8_t* const*> rowPtrs) const;
+
   // Reconstruct a flat RowVector of `rowType` from pre-split per-row byte
   // ranges (one entry per row). Inverse of serialize().
   static RowVectorPtr deserialize(

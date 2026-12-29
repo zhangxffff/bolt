@@ -331,6 +331,10 @@ class QueryConfig {
   static constexpr const char* kTopNRowNumberSpillEnabled =
       "topn_row_number_spill_enabled";
 
+  /// Enables the RadixSortKey + DenseRow fast path for TopNRowNumber.
+  static constexpr const char* kTopNRowNumberRadixDenseEnabled =
+      "topn_row_number_radix_dense_enabled";
+
   /// Export to StringView flag. true means export to StringView type.
   static constexpr const char* kExportToStringViewEnabled =
       "export_to_string_view_enabled";
@@ -1331,6 +1335,12 @@ class QueryConfig {
   /// check the spillEnabled()!
   bool topNRowNumberSpillEnabled() const {
     return get<bool>(kTopNRowNumberSpillEnabled, true);
+  }
+
+  /// Returns true if the RadixSortKey + DenseRow fast path is enabled for
+  /// TopNRowNumber operator.
+  bool topNRowNumberRadixDenseEnabled() const {
+    return get<bool>(kTopNRowNumberRadixDenseEnabled, true);
   }
 
   /// Return 'export to string view enabled' flag.

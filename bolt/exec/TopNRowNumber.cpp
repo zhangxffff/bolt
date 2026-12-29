@@ -31,6 +31,7 @@
 #include "bolt/common/base/SparkCompatibility.h"
 
 #include "bolt/exec/OperatorUtils.h"
+#include "bolt/exec/RadixDenseTopNRowNumber.h"
 #include "bolt/exec/TopNRowNumber.h"
 namespace bytedance::bolt::exec {
 
@@ -144,19 +145,22 @@ TopNRowNumber::TopNRowNumber(
           driverCtx->queryConfig().abandonPartialTopNRowNumberMinRows()),
       abandonPartialMinPct_(
           driverCtx->queryConfig().abandonPartialTopNRowNumberMinPct()),
-      data_(std::make_unique<RowContainer>(
-          slice(inputType_->children(), 0, spillCompareFlags_.size()),
-          slice(
-              inputType_->children(),
-              spillCompareFlags_.size(),
-              inputType_->size()),
-          pool())),
-      comparator_(
-          inputType_,
-          node->sortingKeys(),
-          node->sortingOrders(),
-          data_.get()),
       decodedVectors_(inputType_->size()) {
+  if (RadixDenseTopNRowNumber::canUse(node, driverCtx->queryConfig())) {
+    radixDense_ = std::make_unique<RadixDenseTopNRowNumber>(this, node);
+    return;
+  }
+
+  data_ = std::make_unique<RowContainer>(
+      slice(inputType_->children(), 0, spillCompareFlags_.size()),
+      slice(
+          inputType_->children(),
+          spillCompareFlags_.size(),
+          inputType_->size()),
+      pool());
+  comparator_.emplace(
+      inputType_, node->sortingKeys(), node->sortingOrders(), data_.get());
+
   const auto& keys = node->partitionKeys();
   const auto numKeys = keys.size();
 
@@ -188,7 +192,8 @@ TopNRowNumber::TopNRowNumber(
     lookup_ = std::make_unique<HashLookup>(table_->hashers());
   } else {
     allocator_ = std::make_unique<HashStringAllocator>(pool());
-    singlePartition_ = std::make_unique<TopRows>(allocator_.get(), comparator_);
+    singlePartition_ =
+        std::make_unique<TopRows>(allocator_.get(), *comparator_);
   }
 
   if (generateRowNumber_) {
@@ -196,7 +201,17 @@ TopNRowNumber::TopNRowNumber(
   }
 }
 
+TopNRowNumber::~TopNRowNumber() = default;
+
+bool TopNRowNumber::needsInputFromRadixDense() const {
+  return radixDense_->needsInput();
+}
+
 void TopNRowNumber::addInput(RowVectorPtr input) {
+  if (radixDense_) {
+    radixDense_->addInput(std::move(input));
+    return;
+  }
   if (abandonedPartial_) {
     input_ = std::move(input);
     return;
@@ -263,7 +278,7 @@ bool TopNRowNumber::abandonPartialEarly() const {
 void TopNRowNumber::initializeNewPartitions() {
   for (auto index : lookup_->newGroups) {
     new (lookup_->hits[index] + partitionOffset_)
-        TopRows(table_->stringAllocator(), comparator_);
+        TopRows(table_->stringAllocator(), *comparator_);
   }
 }
 
@@ -276,7 +291,7 @@ void TopNRowNumber::processInputRow(vector_size_t index, TopRows& partition) {
   } else {
     char* topRow = topRows.top();
 
-    if (!comparator_(decodedVectors_, index, topRow)) {
+    if (!(*comparator_)(decodedVectors_, index, topRow)) {
       // Drop this input row.
       return;
     }
@@ -296,6 +311,12 @@ void TopNRowNumber::processInputRow(vector_size_t index, TopRows& partition) {
 }
 
 void TopNRowNumber::noMoreInput() {
+  if (radixDense_) {
+    Operator::noMoreInput();
+    radixDense_->noMoreInput();
+    return;
+  }
+
   updateEstimatedOutputRowSize();
 
   if (spiller_ == nullptr) {
@@ -475,6 +496,9 @@ void TopNRowNumber::appendPartitionRows(
 }
 
 RowVectorPtr TopNRowNumber::getOutput() {
+  if (radixDense_) {
+    return radixDense_->getOutput();
+  }
   if (finished_) {
     return nullptr;
   }
@@ -722,11 +746,18 @@ void TopNRowNumber::setupNextOutput(
 }
 
 bool TopNRowNumber::isFinished() {
+  if (radixDense_) {
+    return radixDense_->isFinished();
+  }
   return finished_;
 }
 
 void TopNRowNumber::close() {
   Operator::close();
+  if (radixDense_) {
+    radixDense_->close();
+    return;
+  }
 
   if (table_) {
     partitionIt_.reset();
@@ -745,10 +776,15 @@ void TopNRowNumber::close() {
 }
 
 void TopNRowNumber::reclaim(
-    uint64_t /*targetBytes*/,
+    uint64_t targetBytes,
     memory::MemoryReclaimer::Stats& stats) {
   BOLT_CHECK(canReclaim());
   BOLT_CHECK(!nonReclaimableSection_);
+
+  if (radixDense_) {
+    radixDense_->reclaim(targetBytes, stats);
+    return;
+  }
 
   if (data_->numRows() == 0) {
     // Nothing to spill.

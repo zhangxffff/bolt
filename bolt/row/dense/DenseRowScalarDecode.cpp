@@ -29,11 +29,13 @@
 
 #include "bolt/row/dense/DenseRowScalar.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <type_traits>
 #include <vector>
 
+#include "bolt/buffer/Buffer.h"
 #include "bolt/row/dense/DenseRowGeneral.h"
 #include "bolt/row/dense/IntVarint.h"
 #include "bolt/vector/ComplexVector.h"
@@ -64,7 +66,6 @@ void readIntColumn(
             r,
             v);
       }
-      flat->setNull(r, false);
       raw[r] = static_cast<T>(v);
     }
   }
@@ -88,7 +89,6 @@ void readColumn(
         } else {
           BOLT_DCHECK(
               v <= 2, "DenseRow: invalid boolean encoding at row {}: {}", r, v);
-          flat->setNull(r, false);
           flat->set(r, v == 2);
         }
       }
@@ -135,7 +135,6 @@ void readColumn(
         if (b == kNullFloatBits) {
           flat->setNull(r, true);
         } else {
-          flat->setNull(r, false);
           if (FOLLY_UNLIKELY(b == (kNullFloatBits ^ 1u))) {
             b ^= 1u;
           }
@@ -159,7 +158,6 @@ void readColumn(
         if (b == kNullDoubleBits) {
           flat->setNull(r, true);
         } else {
-          flat->setNull(r, false);
           if (FOLLY_UNLIKELY(b == (kNullDoubleBits ^ 1ull))) {
             b ^= 1ull;
           }
@@ -172,39 +170,56 @@ void readColumn(
     case TypeKind::VARBINARY: {
       auto* flat = dst.asUnchecked<FlatVector<StringView>>();
       auto* rawValues = flat->mutableRawValues();
-      // Inline values (<= kInlineSize) live in the StringView itself; longer
-      // ones are copied into the vector's string buffer, carved from fixed-size
-      // chunks (a string larger than a chunk gets its own exact allocation).
-      // Fixed chunks avoid both a look-ahead scan of the remaining cursor bytes
-      // and a getRawStringBufferWithSpace call per non-inline value.
-      constexpr size_t kStringChunk = 32 * 1024;
-      char* heap = nullptr;
-      size_t heapRemaining = 0;
+      // Pass 1: validate wire lengths/bounds and sum exact non-inline bytes so
+      // chunk allocations avoid over-allocation and power-of-2 rounding waste.
+      size_t remainingBytes = 0;
       for (vector_size_t r = 0; r < N; ++r) {
-        RowCursor& c = cursors[r];
+        const uint8_t* p = cursors[r].cur;
+        const uint8_t* end = cursors[r].end;
         uint64_t lenPlus{0};
         // Always-on: the length and payload-bounds guards gate a memcpy of a
         // wire-controlled length, so a corrupt/truncated value must fail loudly
         // rather than over-read the input buffer (matches the general decoder).
         BOLT_USER_CHECK(
-            readVarint(c.cur, c.end, lenPlus),
+            readVarint(p, end, lenPlus),
             "DenseRow: malformed varchar length at row {}",
             r);
+        if (lenPlus == 0) {
+          continue;
+        }
+        const auto len = static_cast<size_t>(lenPlus - 1);
+        BOLT_USER_CHECK(
+            static_cast<size_t>(end - p) >= len,
+            "DenseRow: truncated varchar payload at row {}",
+            r);
+        if (len > StringView::kInlineSize) {
+          remainingBytes += len;
+        }
+      }
+      // Pass 2: carve exact chunks capped so size + AlignedBuffer::kPaddedSize
+      // stays on a power-of-2 boundary (avoiding 1.5x preferredSize rounding).
+      constexpr size_t kMaxStringChunk =
+          (256 * 1024) - static_cast<size_t>(AlignedBuffer::kPaddedSize);
+      char* heap = nullptr;
+      size_t heapRemaining = 0;
+      for (vector_size_t r = 0; r < N; ++r) {
+        RowCursor& c = cursors[r];
+        uint64_t lenPlus{0};
+        [[maybe_unused]] const bool ok = readVarint(c.cur, c.end, lenPlus);
+        BOLT_DCHECK(ok, "DenseRow: malformed varchar length at row {}", r);
         if (lenPlus == 0) {
           flat->setNull(r, true);
           continue;
         }
         const auto len = static_cast<size_t>(lenPlus - 1);
-        BOLT_USER_CHECK(
-            static_cast<size_t>(c.end - c.cur) >= len,
-            "DenseRow: truncated varchar payload at row {}",
-            r);
-        flat->setNull(r, false);
+        BOLT_DCHECK_GE(static_cast<size_t>(c.end - c.cur), len);
         if (len <= StringView::kInlineSize) {
           rawValues[r] = StringView(reinterpret_cast<const char*>(c.cur), len);
         } else {
           if (heapRemaining < len) {
-            const size_t alloc = len > kStringChunk ? len : kStringChunk;
+            const size_t alloc = len > kMaxStringChunk
+                ? len
+                : std::min(remainingBytes, kMaxStringChunk);
             heap = flat->getRawStringBufferWithSpace(alloc, /*exactSize=*/true);
             heapRemaining = alloc;
           }
@@ -212,6 +227,7 @@ void readColumn(
           rawValues[r] = StringView(heap, len);
           heap += len;
           heapRemaining -= len;
+          remainingBytes -= len;
         }
         c.cur += len;
       }
@@ -229,7 +245,6 @@ void readColumn(
         if (isNull) {
           flat->setNull(r, true);
         } else {
-          flat->setNull(r, false);
           flat->set(r, Timestamp::fromMicrosNoError(micros));
         }
       }
@@ -248,7 +263,6 @@ void readColumn(
         if (isNull) {
           flat->setNull(r, true);
         } else {
-          flat->setNull(r, false);
           raw[r] = v;
         }
       }

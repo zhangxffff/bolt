@@ -34,6 +34,8 @@
 #include "bolt/exec/Operator.h"
 namespace bytedance::bolt::exec {
 
+class RadixDenseTopNRowNumber;
+
 /// Partitions the input using specified partitioning keys, sorts rows within
 /// partitions using specified sorting keys, assigns row numbers and returns up
 /// to specified number of rows per partition.
@@ -55,7 +57,12 @@ class TopNRowNumber : public Operator {
       DriverCtx* driverCtx,
       const std::shared_ptr<const core::TopNRowNumberNode>& node);
 
+  ~TopNRowNumber() override;
+
   bool needsInput() const override {
+    if (radixDense_) {
+      return needsInputFromRadixDense();
+    }
     if (abandonedPartial_ && (data_->numRows() > 0 || input_ != nullptr)) {
       // This operator switched to a pass-through and needs to produce output
       // before receiving more input.
@@ -83,6 +90,10 @@ class TopNRowNumber : public Operator {
       override;
 
  private:
+  friend class RadixDenseTopNRowNumber;
+
+  bool needsInputFromRadixDense() const;
+
   // A priority queue to keep track of top 'limit' rows for a given partition.
   struct TopRows {
     struct Compare {
@@ -240,9 +251,11 @@ class TopNRowNumber : public Operator {
   // 'spillCompareFlags_' when spilling.
   std::unique_ptr<RowContainer> data_;
 
-  RowComparator comparator_;
+  std::optional<RowComparator> comparator_;
 
   std::vector<DecodedVector> decodedVectors_;
+
+  std::unique_ptr<RadixDenseTopNRowNumber> radixDense_;
 
   bool finished_{false};
 

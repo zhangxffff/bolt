@@ -384,5 +384,42 @@ TEST_F(DenseRowTest, serializeAtNonContiguousOffsets) {
   assertEqualVectors(input, DenseRow::deserialize(data, rowType, pool()));
 }
 
+TEST_F(DenseRowTest, serializeScatterPointers) {
+  auto type = ROW({BIGINT(), VARCHAR(), ARRAY(INTEGER())});
+  VectorFuzzer::Options opts;
+  opts.vectorSize = 10;
+  opts.nullRatio = 0.2;
+  opts.stringLength = 16;
+  opts.containerLength = 4;
+  VectorFuzzer fuzzer(opts, pool(), 53);
+  auto fuzzed = std::dynamic_pointer_cast<RowVector>(
+      fuzzer.fuzzFlat(type, opts.vectorSize));
+  const auto rowType = std::dynamic_pointer_cast<const RowType>(fuzzed->type());
+  const auto n = fuzzed->size();
+  // DenseRow assumes no top-level null rows while preserving child-level nulls.
+  auto input = std::make_shared<RowVector>(
+      pool(), rowType, nullptr, n, fuzzed->children());
+
+  DenseRow rows(input);
+  const auto& sizes = rows.rowSizes();
+  std::vector<std::vector<uint8_t>> slots(n);
+  std::vector<uint8_t*> ptrs(n);
+  for (vector_size_t r = 0; r < n; ++r) {
+    slots[r].assign(sizes[r] + 5, 0xA5);
+    ptrs[r] = slots[r].data();
+  }
+  rows.serialize(folly::Range<uint8_t* const*>(ptrs.data(), ptrs.size()));
+
+  std::vector<std::string_view> data(n);
+  for (vector_size_t r = 0; r < n; ++r) {
+    for (size_t j = sizes[r]; j < slots[r].size(); ++j) {
+      EXPECT_EQ(slots[r][j], 0xA5) << "overwrote guard byte at row " << r;
+    }
+    data[r] = std::string_view(
+        reinterpret_cast<const char*>(slots[r].data()), sizes[r]);
+  }
+  assertEqualVectors(input, DenseRow::deserialize(data, rowType, pool()));
+}
+
 } // namespace
 } // namespace bytedance::bolt::row

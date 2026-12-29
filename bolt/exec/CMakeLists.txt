@@ -88,6 +88,7 @@ bolt_add_library(
   PlanNodeStats.cpp
   ProbeOperatorState.cpp
   PushBasedEvent.cpp
+  RadixDenseTopNRowNumber.cpp
   RowContainer.cpp
   RowNumber.cpp
   RowsStreamingWindowBuild.cpp

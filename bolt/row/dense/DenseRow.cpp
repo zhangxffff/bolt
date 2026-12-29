@@ -282,6 +282,79 @@ void DenseRow::serialize(
   }
 }
 
+void DenseRow::serialize(folly::Range<uint8_t* const*> rowPtrs) const {
+  const auto numRows = state_->numRows;
+  BOLT_USER_CHECK_EQ(
+      rowPtrs.size(),
+      static_cast<size_t>(numRows),
+      "DenseRow::serialize rowPtrs size mismatch");
+  if (numRows == 0 || state_->totalSize == 0) {
+    return;
+  }
+  const auto& rowType = state_->rowVector->type()->asRow();
+  const auto fieldCount = rowType.size();
+
+  uint8_t dummy = 0;
+  std::vector<uint8_t*> cursors(numRows);
+  for (vector_size_t r = 0; r < numRows; ++r) {
+    if (FOLLY_UNLIKELY(rowPtrs[r] == nullptr)) {
+      BOLT_CHECK_EQ(
+          state_->rowSizes[r],
+          size_t{0},
+          "DenseRow::serialize null destination for non-empty row {}",
+          r);
+      cursors[r] = &dummy;
+    } else {
+      cursors[r] = rowPtrs[r];
+    }
+  }
+
+  std::vector<WriteSink> writeSinks;
+  for (size_t k = 0; k < fieldCount; ++k) {
+    const auto& childType = rowType.childAt(k);
+    std::visit(
+        [&](auto& decodedOrPlan) {
+          using T = std::decay_t<decltype(decodedOrPlan)>;
+          if constexpr (std::is_same_v<T, DecodedVector>) {
+            BOLT_CHECK(childType->isPrimitiveType());
+            scalar::writeColumn(
+                *childType, decodedOrPlan, 0, numRows, cursors.data());
+          } else {
+            static_assert(std::is_same_v<T, ColumnPlan>);
+            if (writeSinks.empty()) {
+              writeSinks.resize(numRows);
+            }
+            for (vector_size_t r = 0; r < numRows; ++r) {
+              writeSinks[r].out = cursors[r];
+            }
+            encodeColumnBatch<WriteSink>(
+                *childType,
+                decodedOrPlan,
+                state_->topView.view(),
+                folly::Range<WriteSink*>(writeSinks.data(), numRows),
+                /*rowNulls=*/nullptr);
+            for (vector_size_t r = 0; r < numRows; ++r) {
+              cursors[r] = writeSinks[r].out;
+            }
+          }
+        },
+        state_->decodedOrPlans[k]);
+  }
+
+  for (vector_size_t r = 0; r < numRows; ++r) {
+    if (FOLLY_UNLIKELY(rowPtrs[r] == nullptr)) {
+      continue;
+    }
+    const auto actualSize = static_cast<size_t>(cursors[r] - rowPtrs[r]);
+    const auto expectedSize = state_->rowSizes[r];
+    BOLT_CHECK_EQ(
+        actualSize,
+        expectedSize,
+        "DenseRow::serialize row size mismatch at row {}",
+        r);
+  }
+}
+
 RowVectorPtr DenseRow::deserialize(
     const std::vector<std::string_view>& data,
     const RowTypePtr& rowType,
