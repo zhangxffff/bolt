@@ -39,6 +39,7 @@
 
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/connectors/hive/HiveConfig.h"
+#include "bolt/dwio/common/DirectBufferedInput.h"
 #include "bolt/dwio/common/tests/utils/DataFiles.h"
 #include "bolt/dwio/parquet/RegisterParquetReader.h"
 #include "bolt/dwio/parquet/reader/ParquetReader.h"
@@ -3158,4 +3159,381 @@ TEST_F(ParquetTableScanTest, floatingPointToVarcharMetadataFilter) {
             .sum,
         1);
   }
+}
+
+TEST_F(ParquetTableScanTest, twoPhaseAdaptiveEagerToLazyAndPayloadSkip) {
+  constexpr int32_t kRowsPerRg = 128;
+  constexpr int32_t kNumRgs = 6;
+  constexpr size_t kPayloadLen = 36 * 1024; // ~4.5 MiB uncompressed per RG.
+
+  std::vector<RowVectorPtr> rgs;
+  rgs.reserve(kNumRgs);
+  for (int32_t rg = 0; rg < kNumRgs; ++rg) {
+    std::vector<int64_t> ids(kRowsPerRg);
+    std::vector<std::string> payloads;
+    payloads.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      ids[i] = i * 2; // Even values [0, 254] so id = 1 passes min/max.
+      payloads.emplace_back(kPayloadLen, static_cast<char>('a' + (i % 26)));
+    }
+    auto idVec = makeFlatVector<int64_t>(ids);
+    auto payloadVec = makeFlatVector<StringView>(
+        kRowsPerRg, [&](auto row) { return StringView(payloads[row]); });
+    rgs.push_back(makeRowVector({"id", "payload"}, {idVec, payloadVec}));
+  }
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload"] = false;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  writeToParquetFile(file->getPath(), rgs, writerOptions);
+
+  auto rowType = ROW({"id", "payload"}, {BIGINT(), VARCHAR()});
+  auto runScan = [&](bool twoPhase,
+                     const std::shared_ptr<
+                         dwio::common::TwoPhaseIoAdaptiveState>& state) {
+    auto readPool =
+        rootPool_->addLeafChild(fmt::format("two-phase-skip-{}", twoPhase));
+    dwio::common::ReaderOptions readerOpts(readPool.get());
+    readerOpts.setFileFormat(dwio::common::FileFormat::PARQUET);
+    readerOpts.setFilePreloadThreshold(0);
+    readerOpts.setPrefetchRowGroups(0);
+    readerOpts.setFooterEstimatedSize(64 * 1024);
+    auto ioStats = std::make_shared<io::IoStatistics>();
+    auto fileObj = filesystems::getFileSystem(file->getPath(), nullptr)
+                       ->openFileForRead(file->getPath());
+    auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+        std::move(fileObj),
+        dwio::common::MetricsLog::voidLog(),
+        1,
+        nullptr,
+        1,
+        ioStats,
+        nullptr,
+        readerOpts,
+        nullptr);
+    auto reader = dwio::common::getReaderFactory(
+                      dwio::common::FileFormat::PARQUET)
+                      ->createReader(std::move(bufferedInput), readerOpts);
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
+    scanSpec->addAllChildFields(*rowType);
+    scanSpec->childByName("id")->setFilter(
+        std::make_unique<common::BigintRange>(1, 1, false));
+
+    dwio::common::RowReaderOptions rowOpts;
+    rowOpts.select(std::make_shared<dwio::common::ColumnSelector>(rowType));
+    rowOpts.setScanSpec(scanSpec);
+    rowOpts.setEnableDictionaryFilter(false);
+    rowOpts.setParquetTwoPhaseIoEnabled(twoPhase);
+    rowOpts.setTwoPhaseIoState(state);
+    auto rowReader = reader->createRowReader(rowOpts);
+
+    VectorPtr batch = BaseVector::create(rowType, 0, readPool.get());
+    uint64_t totalRows = 0;
+    while (rowReader->next(kRowsPerRg, batch)) {
+      totalRows += batch->size();
+    }
+    return std::make_pair(totalRows, ioStats->rawBytesRead());
+  };
+
+  auto state = std::make_shared<dwio::common::TwoPhaseIoAdaptiveState>();
+  const auto off = runScan(false, nullptr);
+  const auto on = runScan(true, state);
+  EXPECT_EQ(off.first, 0);
+  EXPECT_EQ(on.first, 0);
+  EXPECT_EQ(state->mode, dwio::common::TwoPhaseIoAdaptiveState::Mode::kLazy);
+  EXPECT_EQ(state->observedRowGroups, kNumRgs);
+  EXPECT_EQ(state->payloadSkippedRowGroups, kNumRgs);
+  EXPECT_EQ(state->lazyRowGroupsScheduled, kNumRgs - 1);
+  EXPECT_LT(on.second * 2, off.second);
+}
+
+TEST_F(ParquetTableScanTest, twoPhaseAdaptiveFallbackToEagerAndCooldown) {
+  constexpr int32_t kRowsPerRg = 128;
+  constexpr size_t kPayloadLen = 36 * 1024; // ~4.5 MiB uncompressed per RG.
+
+  auto makeRg = [&](bool matchFilter) {
+    std::vector<int64_t> ids(kRowsPerRg);
+    std::vector<std::string> payloads;
+    payloads.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      if (matchFilter) {
+        ids[i] = 1000;
+      } else {
+        // Min/max [0, 2000] overlaps [500, 1500], yet 0 rows match.
+        ids[i] = i == 0 ? 0 : 2000;
+      }
+      payloads.emplace_back(kPayloadLen, static_cast<char>('A' + (i % 26)));
+    }
+    auto idVec = makeFlatVector<int64_t>(ids);
+    auto payloadVec = makeFlatVector<StringView>(
+        kRowsPerRg, [&](auto row) { return StringView(payloads[row]); });
+    return makeRowVector({"id", "payload"}, {idVec, payloadVec});
+  };
+
+  // RG 0..1 skip payload (RG 0 switches EAGER -> LAZY); RG 2..6 all hit
+  // (RG 2..3 hit in LAZY and fall back to EAGER with cooldown; RG 4..6 run
+  // eagerly and decrement cooldown from 16 -> 13).
+  std::vector<RowVectorPtr> rgs = {
+      makeRg(false),
+      makeRg(false),
+      makeRg(true),
+      makeRg(true),
+      makeRg(true),
+      makeRg(true),
+      makeRg(true)};
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload"] = false;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  writeToParquetFile(file->getPath(), rgs, writerOptions);
+
+  auto rowType = ROW({"id", "payload"}, {BIGINT(), VARCHAR()});
+  auto runScan = [&](bool twoPhase,
+                     const std::shared_ptr<
+                         dwio::common::TwoPhaseIoAdaptiveState>& state) {
+    auto readPool =
+        rootPool_->addLeafChild(fmt::format("two-phase-fallback-{}", twoPhase));
+    dwio::common::ReaderOptions readerOpts(readPool.get());
+    readerOpts.setFileFormat(dwio::common::FileFormat::PARQUET);
+    readerOpts.setFilePreloadThreshold(0);
+    readerOpts.setPrefetchRowGroups(0);
+    readerOpts.setFooterEstimatedSize(64 * 1024);
+    auto ioStats = std::make_shared<io::IoStatistics>();
+    auto fileObj = filesystems::getFileSystem(file->getPath(), nullptr)
+                       ->openFileForRead(file->getPath());
+    auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+        std::move(fileObj),
+        dwio::common::MetricsLog::voidLog(),
+        1,
+        nullptr,
+        1,
+        ioStats,
+        nullptr,
+        readerOpts,
+        nullptr);
+    auto reader = dwio::common::getReaderFactory(
+                      dwio::common::FileFormat::PARQUET)
+                      ->createReader(std::move(bufferedInput), readerOpts);
+
+    auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
+    scanSpec->addAllChildFields(*rowType);
+    scanSpec->childByName("id")->setFilter(
+        std::make_unique<common::BigintRange>(500, 1500, false));
+
+    dwio::common::RowReaderOptions rowOpts;
+    rowOpts.select(std::make_shared<dwio::common::ColumnSelector>(rowType));
+    rowOpts.setScanSpec(scanSpec);
+    rowOpts.setEnableDictionaryFilter(false);
+    rowOpts.setParquetTwoPhaseIoEnabled(twoPhase);
+    rowOpts.setTwoPhaseIoState(state);
+    auto rowReader = reader->createRowReader(rowOpts);
+
+    VectorPtr batch = BaseVector::create(rowType, 0, readPool.get());
+    uint64_t totalRows = 0;
+    uint64_t totalPayloadBytes = 0;
+    while (rowReader->next(kRowsPerRg, batch)) {
+      auto* row = batch->asUnchecked<RowVector>();
+      if (row->size() == 0) {
+        continue;
+      }
+      auto* payload = row->childAt(1)->loadedVector()->asFlatVector<StringView>();
+      for (vector_size_t i = 0; i < row->size(); ++i) {
+        totalPayloadBytes += payload->valueAt(i).size();
+      }
+      totalRows += row->size();
+    }
+    return std::make_pair(totalRows, totalPayloadBytes);
+  };
+
+  auto state = std::make_shared<dwio::common::TwoPhaseIoAdaptiveState>();
+  const auto off = runScan(false, nullptr);
+  const auto on = runScan(true, state);
+  EXPECT_EQ(off.first, 5 * kRowsPerRg);
+  EXPECT_EQ(on, off);
+  EXPECT_EQ(state->mode, dwio::common::TwoPhaseIoAdaptiveState::Mode::kEager);
+  EXPECT_EQ(state->observedRowGroups, 7);
+  EXPECT_EQ(state->payloadSkippedRowGroups, 2);
+  EXPECT_EQ(state->lazyRowGroupsScheduled, 3);
+  EXPECT_EQ(
+      state->cooldownRowGroups,
+      dwio::common::TwoPhaseIoAdaptiveState::kFallbackCooldownRgs - 3);
+}
+
+TEST_F(ParquetTableScanTest, twoPhaseSkipsSmallRowGroupBelowThreshold) {
+  constexpr int32_t kRowsPerRg = 64;
+  auto makeRg = [&]() {
+    std::vector<int64_t> ids(kRowsPerRg);
+    std::vector<std::string> payloads;
+    payloads.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      ids[i] = i * 2;
+      payloads.emplace_back(512, static_cast<char>('a' + (i % 26)));
+    }
+    return makeRowVector(
+        {"id", "payload"},
+        {makeFlatVector<int64_t>(ids),
+         makeFlatVector<StringView>(
+             kRowsPerRg, [&](auto row) { return StringView(payloads[row]); })});
+  };
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload"] = false;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  writeToParquetFile(file->getPath(), {makeRg(), makeRg()}, writerOptions);
+
+  auto rowType = ROW({"id", "payload"}, {BIGINT(), VARCHAR()});
+  auto state = std::make_shared<dwio::common::TwoPhaseIoAdaptiveState>();
+  auto readPool = rootPool_->addLeafChild("two-phase-small");
+  dwio::common::ReaderOptions readerOpts(readPool.get());
+  readerOpts.setFileFormat(dwio::common::FileFormat::PARQUET);
+  readerOpts.setFilePreloadThreshold(0);
+  readerOpts.setPrefetchRowGroups(0);
+  auto ioStats = std::make_shared<io::IoStatistics>();
+  auto fileObj = filesystems::getFileSystem(file->getPath(), nullptr)
+                     ->openFileForRead(file->getPath());
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      std::move(fileObj),
+      dwio::common::MetricsLog::voidLog(),
+      1,
+      nullptr,
+      1,
+      ioStats,
+      nullptr,
+      readerOpts,
+      nullptr);
+  auto reader =
+      dwio::common::getReaderFactory(dwio::common::FileFormat::PARQUET)
+          ->createReader(std::move(bufferedInput), readerOpts);
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("<root>");
+  scanSpec->addAllChildFields(*rowType);
+  scanSpec->childByName("id")->setFilter(
+      std::make_unique<common::BigintRange>(1, 1, false));
+  dwio::common::RowReaderOptions rowOpts;
+  rowOpts.select(std::make_shared<dwio::common::ColumnSelector>(rowType));
+  rowOpts.setScanSpec(scanSpec);
+  rowOpts.setEnableDictionaryFilter(false);
+  rowOpts.setParquetTwoPhaseIoEnabled(true);
+  rowOpts.setTwoPhaseIoState(state);
+  auto rowReader = reader->createRowReader(rowOpts);
+
+  VectorPtr batch = BaseVector::create(rowType, 0, readPool.get());
+  uint64_t totalRows = 0;
+  while (rowReader->next(kRowsPerRg, batch)) {
+    totalRows += batch->size();
+  }
+  EXPECT_EQ(totalRows, 0);
+  EXPECT_EQ(state->observedRowGroups, 0);
+  EXPECT_EQ(state->lazyRowGroupsScheduled, 0);
+}
+
+TEST_F(
+    ParquetTableScanTest,
+    twoPhaseTaskLevelRemainingFilterAcrossSplitsAndSparseMatch) {
+  constexpr int32_t kRowsPerSplit = 128;
+  constexpr size_t kPayloadLen = 36 * 1024; // ~4.5 MiB uncompressed per split.
+  auto makeSplitFile = [&](int64_t startId) {
+    std::vector<int64_t> ids(kRowsPerSplit);
+    std::vector<std::string> tags;
+    std::vector<std::string> payloads;
+    tags.reserve(kRowsPerSplit);
+    payloads.reserve(kRowsPerSplit);
+    for (int32_t i = 0; i < kRowsPerSplit; ++i) {
+      const int64_t id = startId + i;
+      ids[i] = id;
+      tags.push_back(fmt::format("t{}", id % 7));
+      payloads.emplace_back(kPayloadLen, static_cast<char>('a' + (id % 26)));
+    }
+    auto data = makeRowVector(
+        {"id", "tag", "m1", "payload"},
+        {makeFlatVector<int64_t>(ids),
+         makeFlatVector<StringView>(
+             kRowsPerSplit, [&](auto row) { return StringView(tags[row]); }),
+         makeMapVector<StringView, int64_t>(
+             kRowsPerSplit,
+             [](auto row) { return row % 3 == 0 ? 0 : 2; },
+             [](auto idx) { return idx % 2 == 0 ? "a"_sv : "b"_sv; },
+             [&](auto idx) { return startId + idx; },
+             [](auto row) { return row % 5 == 0; }),
+         makeFlatVector<StringView>(kRowsPerSplit, [&](auto row) {
+           return StringView(payloads[row]);
+         })});
+    auto file = exec::test::TempFilePath::create();
+    WriterOptions writerOptions;
+    writerOptions.compression = common::CompressionKind_NONE;
+    writerOptions.columnEnableDictionaryMap["payload"] = false;
+    writerOptions.flushPolicyFactory = [kRowsPerSplit] {
+      return std::make_unique<DefaultFlushPolicy>(
+          kRowsPerSplit, std::numeric_limits<int64_t>::max());
+    };
+    writeToParquetFile(file->getPath(), {data}, writerOptions);
+    return file;
+  };
+
+  std::vector<std::shared_ptr<exec::test::TempFilePath>> files;
+  std::vector<std::shared_ptr<connector::ConnectorSplit>> splits;
+  for (int i = 0; i < 4; ++i) {
+    files.push_back(makeSplitFile(i * kRowsPerSplit));
+    splits.push_back(makeSplit(files.back()->getPath()));
+  }
+
+  auto rowType =
+      ROW({"id", "tag", "m1", "payload"},
+          {BIGINT(), VARCHAR(), MAP(VARCHAR(), BIGINT()), VARCHAR()});
+
+  auto runQuery = [&](const std::string& remainingFilter,
+                      bool twoPhase,
+                      int64_t limit = -1) {
+    auto builder = PlanBuilder(pool()).tableScan(
+        "hive_table", rowType, {}, {}, remainingFilter, rowType, false);
+    if (limit > 0) {
+      builder = builder.limit(0, limit, false);
+    }
+    auto plan = builder.planNode();
+    std::shared_ptr<exec::Task> task;
+    return AssertQueryBuilder(plan)
+        .config(
+            core::QueryConfig::kParquetTwoPhaseIoEnabled,
+            twoPhase ? "true" : "false")
+        .config(core::QueryConfig::kPreferredOutputBatchRows, "64")
+        .config(core::QueryConfig::kMaxOutputBatchRows, "64")
+        .splits(splits)
+        .copyResults(pool(), task);
+  };
+
+  // Multi-column OR remaining filter matching 0 rows across 4 1-RG splits.
+  auto emptyOff = runQuery("id = 9999 OR tag = 'never'", false);
+  auto emptyOn = runQuery("id = 9999 OR tag = 'never'", true);
+  EXPECT_EQ(emptyOff->size(), 0);
+  EXPECT_EQ(emptyOn->size(), 0);
+
+  // Sparse match with multiReferencedFields_ (id & tag also projected out).
+  const std::string sparseExpr =
+      "(id >= 10 AND id < 25) OR (id >= 390 AND id < 405)";
+  auto sparseOff = runQuery(sparseExpr, false);
+  auto sparseOn = runQuery(sparseExpr, true);
+  EXPECT_EQ(sparseOn->size(), 30);
+  EXPECT_TRUE(assertEqualResults({sparseOff}, {sparseOn}));
+
+  // LIMIT early exit preserves exact result.
+  auto limitOff = runQuery("id >= 0", false, 5);
+  auto limitOn = runQuery("id >= 0", true, 5);
+  EXPECT_EQ(limitOn->size(), 5);
+  EXPECT_TRUE(assertEqualResults({limitOff}, {limitOn}));
 }

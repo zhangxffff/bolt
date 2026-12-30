@@ -1552,5 +1552,78 @@ TEST_F(HiveConnectorTest, copyLazyLoadTokenOptions) {
   }
 }
 
+TEST_F(HiveConnectorTest, twoPhaseIoAdaptiveStateAndOptions) {
+  using State = dwio::common::TwoPhaseIoAdaptiveState;
+  State state;
+  EXPECT_EQ(state.mode, State::Mode::kEager);
+
+  // Eligibility requires delayedBytes >= 4 MiB and >= 50% of totalBytes.
+  EXPECT_FALSE(state.isEligible((4ULL << 20) - 1, 5ULL << 20));
+  EXPECT_FALSE(state.isEligible(4ULL << 20, 9ULL << 20));
+  EXPECT_TRUE(state.isEligible(4ULL << 20, 8ULL << 20));
+
+  // Optional fast-start for extreme wide tables with pushed primitive filter.
+  EXPECT_FALSE(state.shouldUseLazy(32ULL << 20, 40ULL << 20, true));
+  EXPECT_FALSE(state.shouldUseLazy(32ULL << 20, 35ULL << 20, false));
+  EXPECT_TRUE(state.shouldUseLazy(32ULL << 20, 35ULL << 20, true));
+
+  // Eager hit keeps kEager; first skip enters kLazy.
+  state.recordCompletedRowGroup(
+      /*payloadWasSkipped=*/false, /*scheduledLazy=*/false);
+  EXPECT_EQ(state.mode, State::Mode::kEager);
+  EXPECT_EQ(state.observedRowGroups, 1);
+  // Once observedRowGroups > 0, fast-start no longer triggers.
+  EXPECT_FALSE(state.shouldUseLazy(32ULL << 20, 35ULL << 20, true));
+
+  state.recordCompletedRowGroup(
+      /*payloadWasSkipped=*/true, /*scheduledLazy=*/false);
+  EXPECT_EQ(state.mode, State::Mode::kLazy);
+  EXPECT_EQ(state.payloadSkippedRowGroups, 1);
+
+  // Eagerly prefetched in-flight RG does not count toward fallback.
+  state.recordCompletedRowGroup(
+      /*payloadWasSkipped=*/false, /*scheduledLazy=*/false);
+  EXPECT_EQ(state.mode, State::Mode::kLazy);
+  EXPECT_EQ(state.consecutiveHitInLazy, 0);
+
+  // Two consecutive lazy payload hits fall back to kEager with cooldown.
+  state.recordCompletedRowGroup(
+      /*payloadWasSkipped=*/false, /*scheduledLazy=*/true);
+  EXPECT_EQ(state.mode, State::Mode::kLazy);
+  state.recordCompletedRowGroup(
+      /*payloadWasSkipped=*/false, /*scheduledLazy=*/true);
+  EXPECT_EQ(state.mode, State::Mode::kEager);
+  EXPECT_EQ(state.cooldownRowGroups, State::kFallbackCooldownRgs);
+
+  // Skips during cooldown keep kEager until cooldown expires.
+  for (uint32_t i = 0; i < State::kFallbackCooldownRgs; ++i) {
+    state.recordCompletedRowGroup(
+        /*payloadWasSkipped=*/true, /*scheduledLazy=*/false);
+    EXPECT_EQ(state.mode, State::Mode::kEager);
+  }
+  state.recordCompletedRowGroup(
+      /*payloadWasSkipped=*/true, /*scheduledLazy=*/false);
+  EXPECT_EQ(state.mode, State::Mode::kLazy);
+
+  // moveAdaptationFrom preserves state across split preloading.
+  State copiedState;
+  copiedState.moveAdaptationFrom(state);
+  EXPECT_EQ(copiedState.mode, state.mode);
+  EXPECT_EQ(copiedState.observedRowGroups, state.observedRowGroups);
+  EXPECT_EQ(copiedState.payloadSkippedRowGroups, state.payloadSkippedRowGroups);
+  EXPECT_EQ(copiedState.cooldownRowGroups, state.cooldownRowGroups);
+
+  // RowReaderOptions preserves two-phase I/O options on copy.
+  auto statePtr = std::make_shared<State>(state);
+  dwio::common::RowReaderOptions opts;
+  opts.setParquetTwoPhaseIoEnabled(true);
+  opts.setRemainingFilterColumns({"c_rem"});
+  opts.setTwoPhaseIoState(statePtr);
+  dwio::common::RowReaderOptions copiedOpts(opts);
+  EXPECT_TRUE(copiedOpts.getParquetTwoPhaseIoEnabled());
+  EXPECT_EQ(copiedOpts.getRemainingFilterColumns().count("c_rem"), 1);
+  EXPECT_EQ(copiedOpts.getTwoPhaseIoState(), statePtr);
+}
+
 } // namespace
 } // namespace bytedance::bolt::connector::hive

@@ -118,6 +118,98 @@ struct TableParameter {
   static constexpr const char* kSkipHeaderLineCount = "skip.header.line.count";
 };
 
+/// Task-level adaptive controller for two-phase lazy Parquet I/O.
+/// Owned by HiveDataSource (shared across splits of the same Task) and
+/// accessed single-threadedly by the scan driver.
+struct TwoPhaseIoAdaptiveState {
+  enum class Mode : uint8_t { kEager = 0, kLazy = 1 };
+
+  Mode mode{Mode::kEager};
+  // Total eligible row groups observed across all splits of this Task.
+  uint32_t observedRowGroups{0};
+  // Consecutive eligible row groups in kEager that skipped payload loading.
+  uint32_t consecutiveSkippedInEager{0};
+  // Consecutive eligible row groups in kLazy that loaded payload (no skip).
+  uint32_t consecutiveHitInLazy{0};
+  // Cooldown counter after switching kLazy -> kEager before re-entering kLazy.
+  uint32_t cooldownRowGroups{0};
+  // Observability counters (Task-level).
+  uint32_t lazyRowGroupsScheduled{0};
+  uint32_t payloadSkippedRowGroups{0};
+
+  static constexpr uint64_t kMinDelayedBytes = 4ULL << 20; // 4 MiB
+  static constexpr uint64_t kMinDelayedRatioPct = 50; // 50%
+  static constexpr uint64_t kFastStartMinDelayedBytes = 32ULL << 20; // 32 MiB
+  static constexpr uint64_t kFastStartMinDelayedRatioPct = 90; // 90%
+  static constexpr uint32_t kSkipsToEnterLazy = 1;
+  static constexpr uint32_t kHitsToFallbackEager = 2;
+  static constexpr uint32_t kFallbackCooldownRgs = 16;
+
+  bool isEligible(uint64_t delayedBytes, uint64_t totalBytes) const {
+    return totalBytes > 0 && delayedBytes >= kMinDelayedBytes &&
+        delayedBytes * 100 >= totalBytes * kMinDelayedRatioPct;
+  }
+
+  bool shouldUseLazy(
+      uint64_t delayedBytes,
+      uint64_t totalBytes,
+      bool hasPushedPrimitiveFilter) const {
+    if (mode == Mode::kLazy) {
+      return true;
+    }
+    return observedRowGroups == 0 && hasPushedPrimitiveFilter &&
+        totalBytes > 0 && delayedBytes >= kFastStartMinDelayedBytes &&
+        delayedBytes * 100 >= totalBytes * kFastStartMinDelayedRatioPct;
+  }
+
+  void recordCompletedRowGroup(bool payloadWasSkipped, bool scheduledLazy) {
+    ++observedRowGroups;
+    if (payloadWasSkipped) {
+      ++payloadSkippedRowGroups;
+    }
+    if (mode == Mode::kEager) {
+      if (cooldownRowGroups > 0) {
+        --cooldownRowGroups;
+        consecutiveSkippedInEager = 0;
+        return;
+      }
+      if (payloadWasSkipped) {
+        if (++consecutiveSkippedInEager >= kSkipsToEnterLazy) {
+          mode = Mode::kLazy;
+          consecutiveSkippedInEager = 0;
+          consecutiveHitInLazy = 0;
+        }
+      } else {
+        consecutiveSkippedInEager = 0;
+      }
+    } else {
+      if (!scheduledLazy) {
+        // Ignore eagerly prefetched row groups that were already in flight
+        // when mode transitioned to kLazy.
+        return;
+      }
+      if (payloadWasSkipped) {
+        consecutiveHitInLazy = 0;
+      } else if (++consecutiveHitInLazy >= kHitsToFallbackEager) {
+        mode = Mode::kEager;
+        consecutiveHitInLazy = 0;
+        consecutiveSkippedInEager = 0;
+        cooldownRowGroups = kFallbackCooldownRgs;
+      }
+    }
+  }
+
+  void moveAdaptationFrom(const TwoPhaseIoAdaptiveState& other) {
+    mode = other.mode;
+    observedRowGroups = other.observedRowGroups;
+    consecutiveSkippedInEager = other.consecutiveSkippedInEager;
+    consecutiveHitInLazy = other.consecutiveHitInLazy;
+    cooldownRowGroups = other.cooldownRowGroups;
+    lazyRowGroupsScheduled = other.lazyRowGroupsScheduled;
+    payloadSkippedRowGroups = other.payloadSkippedRowGroups;
+  }
+};
+
 struct RowNumberColumnInfo {
   column_index_t insertPosition;
   std::string name;
@@ -189,6 +281,9 @@ class RowReaderOptions {
   // Number of levels per Parquet rep/def streaming window. Zero disables
   // streaming and uses the legacy preload path.
   int32_t parquetRepDefStreamingWindowSize_{2 * 1024};
+  bool parquetTwoPhaseIoEnabled_{false};
+  std::unordered_set<std::string> remainingFilterColumns_;
+  std::shared_ptr<TwoPhaseIoAdaptiveState> twoPhaseIoState_;
   bool useColumnNamesForColumnMapping_{false};
 
   // Hard upper bound on the in-memory bytes a single batch is allowed to
@@ -528,6 +623,30 @@ class RowReaderOptions {
     return parquetRepDefStreamingWindowSize_;
   }
 
+  void setParquetTwoPhaseIoEnabled(bool enabled) {
+    parquetTwoPhaseIoEnabled_ = enabled;
+  }
+
+  bool getParquetTwoPhaseIoEnabled() const {
+    return parquetTwoPhaseIoEnabled_;
+  }
+
+  void setRemainingFilterColumns(std::unordered_set<std::string> columns) {
+    remainingFilterColumns_ = std::move(columns);
+  }
+
+  const std::unordered_set<std::string>& getRemainingFilterColumns() const {
+    return remainingFilterColumns_;
+  }
+
+  void setTwoPhaseIoState(std::shared_ptr<TwoPhaseIoAdaptiveState> state) {
+    twoPhaseIoState_ = std::move(state);
+  }
+
+  const std::shared_ptr<TwoPhaseIoAdaptiveState>& getTwoPhaseIoState() const {
+    return twoPhaseIoState_;
+  }
+
   RowReaderOptions& setUseColumnNamesForColumnMapping(bool flag) {
     useColumnNamesForColumnMapping_ = flag;
     return *this;
@@ -602,6 +721,7 @@ class RowReaderOptions {
     ss << "parquetRepDefMemoryLimit_=" << parquetRepDefMemoryLimit_ << ", ";
     ss << "parquetRepDefStreamingWindowSize_="
        << parquetRepDefStreamingWindowSize_ << ", ";
+    ss << "parquetTwoPhaseIoEnabled_=" << parquetTwoPhaseIoEnabled_ << ", ";
     ss << "maxBatchBytes_=" << maxBatchBytes_ << ", ";
     ss << "useColumnNamesForColumnMapping_="
        << (useColumnNamesForColumnMapping_ ? "true" : "false");

@@ -77,6 +77,7 @@ HiveDataSource::HiveDataSource(
   }
   parquetRepDefStreamingWindowSize_ =
       queryConfig.parquetRepDefStreamingWindowSize();
+  parquetTwoPhaseIoEnabled_ = queryConfig.parquetTwoPhaseIoEnabled();
   for (const auto& key : HiveConfig::hms_session_key) {
     std::optional<std::string> value = queryConfig.get<std::string>(key);
     if (value.has_value()) {
@@ -169,6 +170,7 @@ HiveDataSource::HiveDataSource(
       columnNames[readerRowNames[i]] = i;
     }
     for (auto& input : remainingFilterExpr->distinctFields()) {
+      remainingFilterColumns_.insert(input->field());
       auto it = columnNames.find(input->field());
       if (it != columnNames.end()) {
         multiReferencedFields_.push_back(it->second);
@@ -394,6 +396,16 @@ std::unique_ptr<SplitReader> HiveDataSource::createConfiguredSplitReader(
       decodeRepDefPageCount_);
   splitReader->rowReaderOptions().setParquetRepDefStreamingWindowSize(
       parquetRepDefStreamingWindowSize_);
+  if (parquetTwoPhaseIoEnabled_) {
+    if (!twoPhaseIoState_) {
+      twoPhaseIoState_ =
+          std::make_shared<dwio::common::TwoPhaseIoAdaptiveState>();
+    }
+    splitReader->rowReaderOptions().setParquetTwoPhaseIoEnabled(true);
+    splitReader->rowReaderOptions().setRemainingFilterColumns(
+        remainingFilterColumns_);
+    splitReader->rowReaderOptions().setTwoPhaseIoState(twoPhaseIoState_);
+  }
   splitReader->rowReaderOptions().setParquetRepDefMemoryLimit(
       parquetRepDefMemoryLimit_);
   splitReader->rowReaderOptions().setParquetReaderImplicitCastMask(
@@ -909,6 +921,12 @@ void HiveDataSource::setFromDataSource(
   }
   source->scanSpec_->moveAdaptationFrom(*scanSpec_);
   scanSpec_ = std::move(source->scanSpec_);
+  if (twoPhaseIoState_ && source->twoPhaseIoState_) {
+    source->twoPhaseIoState_->moveAdaptationFrom(*twoPhaseIoState_);
+    twoPhaseIoState_ = std::move(source->twoPhaseIoState_);
+  } else if (source->twoPhaseIoState_) {
+    twoPhaseIoState_ = std::move(source->twoPhaseIoState_);
+  }
   releaseSplitReader();
   splitReader_ = std::move(source->splitReader_);
   lazyLoadToken_ = std::move(source->lazyLoadToken_);

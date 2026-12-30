@@ -264,6 +264,8 @@ class ReaderBase {
   /// the data still exists in the buffered inputs.
   bool isRowGroupBuffered(int32_t rowGroupIndex) const;
 
+  const RowGroupInputs* rowGroupInputsFor(uint32_t rowGroupIndex) const;
+
   static std::shared_ptr<const dwio::common::TypeWithId> createTypeWithId(
       const std::shared_ptr<const dwio::common::TypeWithId>& inputType,
       const RowTypePtr& rowTypePtr,
@@ -320,9 +322,8 @@ class ReaderBase {
   std::unordered_map<std::string, thrift::ConvertedType::type>
       convertedTypesByPath_;
 
-  // Map from row group index to pre-created loading BufferedInput.
-  std::unordered_map<uint32_t, std::shared_ptr<dwio::common::BufferedInput>>
-      inputs_;
+  // Map from row group index to pre-created loading BufferedInput(s).
+  std::unordered_map<uint32_t, RowGroupInputs> inputs_;
 
   std::shared_ptr<::parquet::encryption::CryptoFactory> cryptoFactory_;
 
@@ -1386,10 +1387,19 @@ void ReaderBase::scheduleRowGroups(
       static_cast<int64_t>(rowGroupIds.size() - currentGroup));
   for (auto i = 0; i < numRowGroupsToLoad; i++) {
     auto thisGroup = rowGroupIds[currentGroup + i];
-    if (!inputs_[thisGroup]) {
+    if (!inputs_[thisGroup].filterInput) {
       inputs_[thisGroup] = reader.loadRowGroup(thisGroup, input_);
     }
   }
+}
+
+const RowGroupInputs* ReaderBase::rowGroupInputsFor(
+    uint32_t rowGroupIndex) const {
+  auto it = inputs_.find(rowGroupIndex);
+  if (it == inputs_.end()) {
+    return nullptr;
+  }
+  return &it->second;
 }
 
 namespace {
@@ -1624,7 +1634,10 @@ class ParquetRowReader::Impl {
         options_.getDecodeRepDefPageCount(),
         options_.getParquetRepDefMemoryLimit(),
         options_.getParquetRepDefStreamingWindowSize(),
-        options_.parquetReaderImplicitCastMask());
+        options_.parquetReaderImplicitCastMask(),
+        options_.getParquetTwoPhaseIoEnabled(),
+        options_.getRemainingFilterColumns(),
+        options_.getTwoPhaseIoState());
 
     auto requestedTypeWithId = ReaderBase::createTypeWithId(
         dwio::common::TypeWithId::create(requestedType_),
@@ -2056,15 +2069,24 @@ class ParquetRowReader::Impl {
   }
 
   bool advanceToNextRowGroup() {
+    auto& structReader = static_cast<StructColumnReader&>(*columnReader_);
+    if (currentRowGroupPtr_ != nullptr &&
+        currentRowInGroup_ >= rowsInCurrentRowGroup_) {
+      structReader.finalizeActiveRowGroup();
+    }
     if (nextRowGroupIdsIdx_ == rowGroupIds_.size()) {
       return false;
     }
 
     auto nextRowGroupIndex = rowGroupIds_[nextRowGroupIdsIdx_];
     readerBase_->scheduleRowGroups(
-        rowGroupIds_,
-        nextRowGroupIdsIdx_,
-        static_cast<StructColumnReader&>(*columnReader_));
+        rowGroupIds_, nextRowGroupIdsIdx_, structReader);
+    if (const auto* rgInputs =
+            readerBase_->rowGroupInputsFor(nextRowGroupIndex)) {
+      structReader.setActiveRowGroupInputs(*rgInputs);
+    } else {
+      structReader.setActiveRowGroupInputs({});
+    }
     currentRowGroupPtr_ = &rowGroups_[rowGroupIds_[nextRowGroupIdsIdx_]];
     rowsInCurrentRowGroup_ = currentRowGroupPtr_->num_rows;
     currentRowInGroup_ = 0;
@@ -2078,10 +2100,7 @@ class ParquetRowReader::Impl {
     cachedBytesPerRow_ = 0;
     int64_t estimatedRowGroupBytes = 0;
     if (maxBatchBytes_ > 0 && rowsInCurrentRowGroup_ > 0) {
-      auto* structReader =
-          dynamic_cast<bytedance::bolt::parquet::StructColumnReader*>(
-              columnReader_.get());
-      if (structReader != nullptr && !requiredColumnNodes_.empty()) {
+      if (!requiredColumnNodes_.empty()) {
         for (const auto& node : requiredColumnNodes_) {
           estimatedRowGroupBytes += readerBase_->estimatedRowGroupBytesInMemory(
               nextRowGroupIndex, *node);

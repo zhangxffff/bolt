@@ -37,6 +37,31 @@
 #include "bolt/type/filter/MapSubscriptFilter.h"
 namespace bytedance::bolt::parquet {
 
+namespace {
+uint64_t sumColumnCompressedBytes(
+    const ParquetTypeWithId& type,
+    const thrift::RowGroup& rowGroup) {
+  if (type.column() != ParquetTypeWithId::kNonLeaf) {
+    if (type.column() >= rowGroup.columns.size()) {
+      return 0;
+    }
+    const auto& chunk = rowGroup.columns[type.column()];
+    if (!chunk.__isset.meta_data ||
+        chunk.meta_data.total_compressed_size <= 0) {
+      return 0;
+    }
+    return static_cast<uint64_t>(chunk.meta_data.total_compressed_size);
+  }
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < type.size(); ++i) {
+    total += sumColumnCompressedBytes(
+        *std::static_pointer_cast<const ParquetTypeWithId>(type.childAt(i)),
+        rowGroup);
+  }
+  return total;
+}
+} // namespace
+
 std::unique_ptr<dwio::common::FormatData> ParquetParams::toFormatData(
     const std::shared_ptr<const dwio::common::TypeWithId>& type,
     const common::ScanSpec& scanSpec) {
@@ -298,7 +323,23 @@ bool ParquetData::rowGroupMatches(
   // Filter out rowgroup if there is statistics.
   if (columnChunk.__isset.meta_data &&
       columnChunk.meta_data.__isset.statistics) {
-    // Prepare bloom filters
+    // Evaluate zero-I/O min/max statistics before issuing any HDFS read for
+    // block or n-gram bloom filters.
+    std::vector<std::pair<
+        std::unique_ptr<struct NgramTokenExtractor>,
+        std::unique_ptr<NGramBloomFilter>>>
+        emptyTokenFilters;
+    auto minMaxStats = buildColumnStatisticsFromThrift(
+        columnChunk.meta_data.statistics,
+        nullptr,
+        std::move(emptyTokenFilters),
+        *type,
+        rowGroup.num_rows);
+    if (!testFilter(filter, minMaxStats.get(), rowGroup.num_rows, type)) {
+      return false;
+    }
+
+    // Min/max passed; load bloom filters only if present in metadata.
     std::unique_ptr<BlockSplitBloomFilter> blockBloomFilter;
     std::vector<std::pair<
         std::unique_ptr<struct NgramTokenExtractor>,
@@ -310,27 +351,31 @@ bool ParquetData::rowGroupMatches(
       case common::FilterKind::kBytesValues:
       case common::FilterKind::kBigintValuesUsingHashTable:
       case common::FilterKind::kBigintRange:
-        blockBloomFilter = loadBlockBloomFilter(rowGroupId, column, input);
+        if (columnChunk.meta_data.__isset.bloom_filter_offset &&
+            columnChunk.meta_data.bloom_filter_offset > 0) {
+          blockBloomFilter = loadBlockBloomFilter(rowGroupId, column, input);
+        }
         break;
       case common::FilterKind::kBytesLike:
-        tokenBloomFilters = loadNGramBloomFilter(rowGroupId, column, input);
+        if (columnChunk.meta_data.__isset.token_bloom_filter_offset &&
+            !columnChunk.meta_data.token_bloom_filter_offset.empty()) {
+          tokenBloomFilters = loadNGramBloomFilter(rowGroupId, column, input);
+        }
         break;
       default:
         break;
     }
 
-    // Build column statistics
-    auto columnStats = buildColumnStatisticsFromThrift(
-        columnChunk.meta_data.statistics,
-        std::move(blockBloomFilter),
-        std::move(tokenBloomFilters),
-        *type,
-        rowGroup.num_rows);
-
-    // Handle regular filter
-    if (!testFilter(filter, columnStats.get(), rowGroup.num_rows, type)) {
-      // We only need to check the first row group.
-      return false;
+    if (blockBloomFilter || !tokenBloomFilters.empty()) {
+      auto columnStats = buildColumnStatisticsFromThrift(
+          columnChunk.meta_data.statistics,
+          std::move(blockBloomFilter),
+          std::move(tokenBloomFilters),
+          *type,
+          rowGroup.num_rows);
+      if (!testFilter(filter, columnStats.get(), rowGroup.num_rows, type)) {
+        return false;
+      }
     }
   }
 
@@ -479,6 +524,13 @@ std::pair<int64_t, int64_t> ParquetData::getRowGroupRegion(
   }
   BOLT_CHECK_GT(end, begin);
   return {begin, end - begin};
+}
+
+uint64_t ParquetData::rowGroupCompressedBytes(uint32_t index) const {
+  if (index >= rowGroups_.size()) {
+    return 0;
+  }
+  return sumColumnCompressedBytes(*type_, rowGroups_[index]);
 }
 
 bool ParquetData::checkColumnFilter(

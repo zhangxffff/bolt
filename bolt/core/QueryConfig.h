@@ -722,6 +722,13 @@ class QueryConfig {
   static constexpr const char* kParquetRepDefStreamingWindowSize =
       "parquet_repdef_streaming_window_size";
 
+  /// Enables Task-level adaptive two-phase lazy HDFS I/O for Parquet scans.
+  /// When enabled, eligible wide row groups transition from eager prefetch to
+  /// deferred payload loading after observing skipped payload row groups, and
+  /// fall back to eager prefetch when consecutive row groups access payload.
+  static constexpr const char* kParquetTwoPhaseIoEnabled =
+      "parquet_two_phase_io_enabled";
+
   /// If true, reorder rows by containerId during hybrid join extraction for
   /// better cache locality. Can be disabled for testing to get deterministic
   /// output order.
@@ -1891,6 +1898,10 @@ class QueryConfig {
 
   int32_t parquetRepDefStreamingWindowSize() const {
     return get<int32_t>(kParquetRepDefStreamingWindowSize, 2 * 1024);
+  }
+
+  bool parquetTwoPhaseIoEnabled() const {
+    return get<bool>(kParquetTwoPhaseIoEnabled, false);
   }
 
   bool enableDynamicConcurrencyAdjustment() const {
