@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include "bolt/dwio/common/Options.h"
 #include "bolt/dwio/common/SelectiveStructColumnReader.h"
 #include "bolt/dwio/parquet/arrow/LevelConversion.h"
@@ -41,6 +43,18 @@ namespace bytedance::bolt::parquet {
 enum class LevelMode;
 class PageReader;
 class ParquetParams;
+
+struct RowGroupInputs {
+  std::shared_ptr<dwio::common::BufferedInput> filterInput;
+  std::shared_ptr<dwio::common::BufferedInput> extraFilterInput;
+  std::shared_ptr<dwio::common::BufferedInput> payloadInput;
+  std::unordered_set<const dwio::common::SelectiveColumnReader*>
+      extraFilterChildren;
+  std::unordered_set<const dwio::common::SelectiveColumnReader*>
+      payloadChildren;
+  bool eligibleForAdaptive{false};
+  bool scheduledLazy{false};
+};
 
 class StructColumnReader : public dwio::common::SelectiveStructColumnReader {
  public:
@@ -59,18 +73,23 @@ class StructColumnReader : public dwio::common::SelectiveStructColumnReader {
 
   void releaseRowGroupReader();
 
-  /// Creates the streams for 'rowGroup'. Checks whether row 'rowGroup'
-  /// has been buffered in 'input'. If true, return the input. Or else creates
-  /// the streams in a new input and loads.
-  std::shared_ptr<dwio::common::BufferedInput> loadRowGroup(
+  /// Creates the streams for 'rowGroup'. When adaptive two-phase I/O is
+  /// enabled on the root struct and the row group passes eligibility
+  /// thresholds, 'filterInput' loads only small tier-0 filter columns eagerly
+  /// while 'extraFilterInput' (tier 1) and 'payloadInput' (tier 2) are loaded
+  /// on demand via advanceFieldReader(). In eager mode, payload membership is
+  /// still tracked so skipped-payload row groups trigger the switch to lazy.
+  RowGroupInputs loadRowGroup(
       uint32_t index,
       const std::shared_ptr<dwio::common::BufferedInput>& input);
 
-  // No-op in Parquet. All readers switch row groups at the same time, there is
-  // no on-demand skipping to a new row group.
+  void setActiveRowGroupInputs(const RowGroupInputs& inputs);
+
+  void finalizeActiveRowGroup();
+
   void advanceFieldReader(
-      dwio::common::SelectiveColumnReader* /*reader*/,
-      int64_t /*offset*/) override {}
+      dwio::common::SelectiveColumnReader* reader,
+      int64_t offset) override;
 
   void setNullsFromRepDefs(PageReader& pageReader);
   const arrow::LevelInfo& levelInfo() const {
@@ -107,7 +126,32 @@ class StructColumnReader : public dwio::common::SelectiveStructColumnReader {
 
   void enqueueRowGroup(uint32_t index, dwio::common::BufferedInput& input);
 
+  static void enqueueChildSubtree(
+      dwio::common::SelectiveColumnReader* child,
+      uint32_t index,
+      dwio::common::BufferedInput& input);
+
+  bool isRootStruct() const;
+
+  bool isPhase1Child(const dwio::common::SelectiveColumnReader* child) const;
+
   bool isRowGroupBuffered(uint32_t index, dwio::common::BufferedInput& input);
+
+  bool twoPhaseIoEnabled_{false};
+  std::unordered_set<std::string> remainingFilterColumns_;
+  std::shared_ptr<dwio::common::TwoPhaseIoAdaptiveState> twoPhaseIoState_;
+  std::shared_ptr<dwio::common::BufferedInput> activeExtraFilterInput_;
+  std::shared_ptr<dwio::common::BufferedInput> activePayloadInput_;
+  std::unordered_set<const dwio::common::SelectiveColumnReader*>
+      activeExtraFilterChildren_;
+  std::unordered_set<const dwio::common::SelectiveColumnReader*>
+      activePayloadChildren_;
+  bool activeExtraFilterLoaded_{false};
+  bool activePayloadLoaded_{false};
+  bool activePayloadTouched_{false};
+  bool activeRowGroupEligible_{false};
+  bool activeRowGroupScheduledLazy_{false};
+  bool activeRowGroupOpen_{false};
 
   // Leaf column reader used for getting nullability information for
   // 'this'. This is nullptr for the root of a table.

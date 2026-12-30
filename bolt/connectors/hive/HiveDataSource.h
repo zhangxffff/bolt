@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include <unordered_set>
 #include <vector>
 
 #include "bolt/common/io/IoStatistics.h"
@@ -276,6 +277,9 @@ class HiveDataSource : public DataSource {
 
   int32_t parquetRepDefMemoryLimit_{16UL << 20};
   int32_t parquetRepDefStreamingWindowSize_{2 * 1024};
+  bool parquetTwoPhaseIoEnabled_{false};
+  std::unordered_set<std::string> remainingFilterColumns_;
+  std::shared_ptr<dwio::common::TwoPhaseIoAdaptiveState> twoPhaseIoState_;
   int32_t decodeRepDefPageCount_{10};
   int64_t parquetReaderImplicitCastMask_{0};
   int64_t parquetMaxBatchBytes_{0};

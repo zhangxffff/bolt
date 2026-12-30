@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include <thrift/protocol/TCompactProtocol.h> //@manual
 #include "bolt/dwio/common/BufferUtil.h"
 #include "bolt/dwio/parquet/reader/PageReader.h"
@@ -39,6 +41,7 @@
 #include "bolt/dwio/parquet/thrift/codegen/parquet_types.h"
 
 #include "bolt/dwio/common/BufferedInput.h"
+#include "bolt/dwio/common/Options.h"
 #include "bolt/dwio/common/ScanSpec.h"
 #include "bolt/dwio/parquet/encryption/InternalFileDecryptor.h"
 
@@ -65,7 +68,11 @@ class ParquetParams : public dwio::common::FormatParams {
       int32_t decodeRepDefPageCount,
       int32_t parquetRepDefMemoryLimit,
       int32_t parquetRepDefStreamingWindowSize,
-      int64_t parquetReaderImplicitCastMask = 0)
+      int64_t parquetReaderImplicitCastMask = 0,
+      bool parquetTwoPhaseIoEnabled = false,
+      std::unordered_set<std::string> remainingFilterColumns = {},
+      std::shared_ptr<dwio::common::TwoPhaseIoAdaptiveState> twoPhaseIoState =
+          nullptr)
       : FormatParams(pool, stats),
         parquetReaderImplicitCastMask(parquetReaderImplicitCastMask),
         metaData_(metaData),
@@ -78,7 +85,10 @@ class ParquetParams : public dwio::common::FormatParams {
         enableDictionaryFilter_(enableDictionaryFilter),
         decodeRepDefPageCount_(decodeRepDefPageCount),
         parquetRepDefMemoryLimit_(parquetRepDefMemoryLimit),
-        parquetRepDefStreamingWindowSize_(parquetRepDefStreamingWindowSize) {}
+        parquetRepDefStreamingWindowSize_(parquetRepDefStreamingWindowSize),
+        parquetTwoPhaseIoEnabled_(parquetTwoPhaseIoEnabled),
+        remainingFilterColumns_(std::move(remainingFilterColumns)),
+        twoPhaseIoState_(std::move(twoPhaseIoState)) {}
 
   // ParquetReaderImplicitCastMask selecting implicit casts to block.
   int64_t parquetReaderImplicitCastMask{0};
@@ -99,6 +109,19 @@ class ParquetParams : public dwio::common::FormatParams {
     return disableFloatingPointToVarcharMetadataFilter_;
   }
 
+  bool parquetTwoPhaseIoEnabled() const {
+    return parquetTwoPhaseIoEnabled_;
+  }
+
+  const std::unordered_set<std::string>& remainingFilterColumns() const {
+    return remainingFilterColumns_;
+  }
+
+  const std::shared_ptr<dwio::common::TwoPhaseIoAdaptiveState>&
+  twoPhaseIoState() const {
+    return twoPhaseIoState_;
+  }
+
  private:
   const thrift::FileMetaData& metaData_;
   const TimestampPrecision timestampPrecision_;
@@ -110,6 +133,9 @@ class ParquetParams : public dwio::common::FormatParams {
   const int32_t decodeRepDefPageCount_;
   const int32_t parquetRepDefMemoryLimit_;
   const int32_t parquetRepDefStreamingWindowSize_;
+  const bool parquetTwoPhaseIoEnabled_;
+  const std::unordered_set<std::string> remainingFilterColumns_;
+  const std::shared_ptr<dwio::common::TwoPhaseIoAdaptiveState> twoPhaseIoState_;
 };
 
 /// Format-specific data created for each leaf column of a Parquet rowgroup.
@@ -301,6 +327,10 @@ class ParquetData : public dwio::common::FormatData {
 
   // Returns the <offset, length> of the row group.
   std::pair<int64_t, int64_t> getRowGroupRegion(uint32_t index) const;
+
+  // Returns the sum of compressed sizes for all leaf columns under this
+  // column's schema subtree in the specified row group.
+  uint64_t rowGroupCompressedBytes(uint32_t index) const;
 
  private:
   // read block split bloom filter
