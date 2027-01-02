@@ -37,6 +37,31 @@
 #include "bolt/type/filter/MapSubscriptFilter.h"
 namespace bytedance::bolt::parquet {
 
+namespace {
+uint64_t sumColumnCompressedBytes(
+    const ParquetTypeWithId& type,
+    const thrift::RowGroup& rowGroup) {
+  if (type.column() != ParquetTypeWithId::kNonLeaf) {
+    if (type.column() >= rowGroup.columns.size()) {
+      return 0;
+    }
+    const auto& chunk = rowGroup.columns[type.column()];
+    if (!chunk.__isset.meta_data ||
+        chunk.meta_data.total_compressed_size <= 0) {
+      return 0;
+    }
+    return static_cast<uint64_t>(chunk.meta_data.total_compressed_size);
+  }
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < type.size(); ++i) {
+    total += sumColumnCompressedBytes(
+        *std::static_pointer_cast<const ParquetTypeWithId>(type.childAt(i)),
+        rowGroup);
+  }
+  return total;
+}
+} // namespace
+
 std::unique_ptr<dwio::common::FormatData> ParquetParams::toFormatData(
     const std::shared_ptr<const dwio::common::TypeWithId>& type,
     const common::ScanSpec& scanSpec) {
@@ -453,6 +478,13 @@ dwio::common::PositionProvider ParquetData::seekToRowGroup(int64_t index) {
 
 void ParquetData::releaseRowGroupReader() {
   reader_.reset();
+}
+
+uint64_t ParquetData::rowGroupCompressedBytes(uint32_t index) const {
+  if (index >= rowGroups_.size()) {
+    return 0;
+  }
+  return sumColumnCompressedBytes(*type_, rowGroups_[index]);
 }
 
 std::pair<int64_t, int64_t> ParquetData::getRowGroupRegion(

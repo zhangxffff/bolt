@@ -119,6 +119,23 @@ class RowReader {
    */
   virtual void resetFilterCaches() = 0;
 
+  /// Loads and materializes any deferred Phase 2 columns for the most recent
+  /// batch returned by next(), using 'remainingIndices' (relative to that
+  /// batch) when non-null. Sets (*materializedChannels)[ch] = true for any
+  /// channel replaced directly at size 'rowsRemaining'.
+  virtual bool materializeDeferredColumns(
+      VectorPtr& /*output*/,
+      const BufferPtr& /*remainingIndices*/,
+      vector_size_t /*rowsRemaining*/,
+      std::vector<bool>* /*materializedChannels*/) {
+    return false;
+  }
+
+  /// Records surviving row count for the most recent batch returned by next()
+  /// when materializeDeferredColumns() was skipped (e.g. 0 rows survived
+  /// remainingFilter).
+  virtual void recordDeferredBatchResult(uint64_t /*rowsSurvived*/) {}
+
   /**
    * Get an estimated row size basing on available statistics. Can
    * differ from the actual row size due to variable-length values.

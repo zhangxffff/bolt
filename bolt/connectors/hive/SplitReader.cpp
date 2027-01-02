@@ -573,6 +573,24 @@ void SplitReader::resetFilterCaches() {
   }
 }
 
+bool SplitReader::materializeDeferredColumns(
+    VectorPtr& output,
+    const BufferPtr& remainingIndices,
+    vector_size_t rowsRemaining,
+    std::vector<bool>* materializedChannels) {
+  if (!baseRowReader_) {
+    return false;
+  }
+  return baseRowReader_->materializeDeferredColumns(
+      output, remainingIndices, rowsRemaining, materializedChannels);
+}
+
+void SplitReader::recordDeferredBatchResult(uint64_t rowsSurvived) {
+  if (baseRowReader_) {
+    baseRowReader_->recordDeferredBatchResult(rowsSurvived);
+  }
+}
+
 void SplitReader::validateReaderCastFilter() const {
   if (isPartOfPaimonSplit_ || !baseReader_ ||
       baseReaderOpts_.getFileFormat() != dwio::common::FileFormat::PARQUET) {

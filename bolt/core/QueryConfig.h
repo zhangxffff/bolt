@@ -722,6 +722,32 @@ class QueryConfig {
   static constexpr const char* kParquetRepDefStreamingWindowSize =
       "parquet_repdef_streaming_window_size";
 
+  /// Enables intra-scan two-phase coalesced lazy I/O for Parquet scans.
+  static constexpr const char* kParquetTwoPhaseIoEnabled =
+      "parquet_two_phase_io_enabled";
+
+  /// Allows remainingFilter-referenced columns to form Phase 1 so payload
+  /// columns stay deferred until remainingFilter confirms surviving rows.
+  static constexpr const char* kParquetTwoPhaseIoRemainingFilterEnabled =
+      "parquet_two_phase_io_remaining_filter_enabled";
+
+  /// Minimum Phase 2 compressed byte ratio required to activate two-phase I/O.
+  static constexpr const char* kParquetTwoPhaseIoMinDeferredBytesRatio =
+      "parquet_two_phase_io_min_deferred_bytes_ratio";
+
+  /// Minimum row filter rate (1 - survived/scanned) below which a Phase 2
+  /// loaded row group counts as low-filter for adaptive fallback.
+  static constexpr const char* kParquetTwoPhaseIoMinFilterRate =
+      "parquet_two_phase_io_min_filter_rate";
+
+  /// Minimum number of observed two-phase row groups before fallback can fire.
+  static constexpr const char* kParquetTwoPhaseIoProbeRowGroups =
+      "parquet_two_phase_io_probe_row_groups";
+
+  /// Consecutive low-filter loaded row groups required to fall back to eager.
+  static constexpr const char* kParquetTwoPhaseIoFallbackConsecutiveRowGroups =
+      "parquet_two_phase_io_fallback_consecutive_row_groups";
+
   /// If true, reorder rows by containerId during hybrid join extraction for
   /// better cache locality. Can be disabled for testing to get deterministic
   /// output order.
@@ -1891,6 +1917,30 @@ class QueryConfig {
 
   int32_t parquetRepDefStreamingWindowSize() const {
     return get<int32_t>(kParquetRepDefStreamingWindowSize, 2 * 1024);
+  }
+
+  bool parquetTwoPhaseIoEnabled() const {
+    return get<bool>(kParquetTwoPhaseIoEnabled, false);
+  }
+
+  bool parquetTwoPhaseIoRemainingFilterEnabled() const {
+    return get<bool>(kParquetTwoPhaseIoRemainingFilterEnabled, true);
+  }
+
+  double parquetTwoPhaseIoMinDeferredBytesRatio() const {
+    return get<double>(kParquetTwoPhaseIoMinDeferredBytesRatio, 0.5);
+  }
+
+  double parquetTwoPhaseIoMinFilterRate() const {
+    return get<double>(kParquetTwoPhaseIoMinFilterRate, 0.85);
+  }
+
+  uint32_t parquetTwoPhaseIoProbeRowGroups() const {
+    return get<uint32_t>(kParquetTwoPhaseIoProbeRowGroups, 2);
+  }
+
+  uint32_t parquetTwoPhaseIoFallbackConsecutiveRowGroups() const {
+    return get<uint32_t>(kParquetTwoPhaseIoFallbackConsecutiveRowGroups, 2);
   }
 
   bool enableDynamicConcurrencyAdjustment() const {

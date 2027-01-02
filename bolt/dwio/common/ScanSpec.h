@@ -177,6 +177,14 @@ class ScanSpec {
     extractValues_ = extractValues;
   }
 
+  bool usedInRemainingFilter() const {
+    return usedInRemainingFilter_;
+  }
+
+  void setUsedInRemainingFilter(bool value) {
+    usedInRemainingFilter_ = value;
+  }
+
   bool keepValues() const {
     return extractValues_ || projectOut_;
   }
@@ -430,6 +438,7 @@ class ScanSpec {
   VectorPtr constantValue_;
   bool projectOut_ = false;
   bool extractValues_ = false;
+  bool usedInRemainingFilter_ = false;
   // True if a string dictionary or flat map in this field should be
   // returned as flat.
   bool makeFlat_ = false;

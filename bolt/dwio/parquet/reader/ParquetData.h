@@ -39,6 +39,7 @@
 #include "bolt/dwio/parquet/thrift/codegen/parquet_types.h"
 
 #include "bolt/dwio/common/BufferedInput.h"
+#include "bolt/dwio/common/Options.h"
 #include "bolt/dwio/common/ScanSpec.h"
 #include "bolt/dwio/parquet/encryption/InternalFileDecryptor.h"
 
@@ -65,7 +66,10 @@ class ParquetParams : public dwio::common::FormatParams {
       int32_t decodeRepDefPageCount,
       int32_t parquetRepDefMemoryLimit,
       int32_t parquetRepDefStreamingWindowSize,
-      int64_t parquetReaderImplicitCastMask = 0)
+      int64_t parquetReaderImplicitCastMask = 0,
+      bool parquetTwoPhaseIoEnabled = false,
+      std::shared_ptr<dwio::common::TwoPhaseIoController> twoPhaseIoController =
+          nullptr)
       : FormatParams(pool, stats),
         parquetReaderImplicitCastMask(parquetReaderImplicitCastMask),
         metaData_(metaData),
@@ -78,7 +82,9 @@ class ParquetParams : public dwio::common::FormatParams {
         enableDictionaryFilter_(enableDictionaryFilter),
         decodeRepDefPageCount_(decodeRepDefPageCount),
         parquetRepDefMemoryLimit_(parquetRepDefMemoryLimit),
-        parquetRepDefStreamingWindowSize_(parquetRepDefStreamingWindowSize) {}
+        parquetRepDefStreamingWindowSize_(parquetRepDefStreamingWindowSize),
+        parquetTwoPhaseIoEnabled_(parquetTwoPhaseIoEnabled),
+        twoPhaseIoController_(std::move(twoPhaseIoController)) {}
 
   // ParquetReaderImplicitCastMask selecting implicit casts to block.
   int64_t parquetReaderImplicitCastMask{0};
@@ -99,6 +105,15 @@ class ParquetParams : public dwio::common::FormatParams {
     return disableFloatingPointToVarcharMetadataFilter_;
   }
 
+  bool parquetTwoPhaseIoEnabled() const {
+    return parquetTwoPhaseIoEnabled_;
+  }
+
+  const std::shared_ptr<dwio::common::TwoPhaseIoController>&
+  twoPhaseIoController() const {
+    return twoPhaseIoController_;
+  }
+
  private:
   const thrift::FileMetaData& metaData_;
   const TimestampPrecision timestampPrecision_;
@@ -110,6 +125,9 @@ class ParquetParams : public dwio::common::FormatParams {
   const int32_t decodeRepDefPageCount_;
   const int32_t parquetRepDefMemoryLimit_;
   const int32_t parquetRepDefStreamingWindowSize_;
+  const bool parquetTwoPhaseIoEnabled_{false};
+  const std::shared_ptr<dwio::common::TwoPhaseIoController>
+      twoPhaseIoController_;
 };
 
 /// Format-specific data created for each leaf column of a Parquet rowgroup.
@@ -158,6 +176,8 @@ class ParquetData : public dwio::common::FormatData {
   dwio::common::PositionProvider seekToRowGroup(int64_t index) override;
 
   void releaseRowGroupReader();
+
+  uint64_t rowGroupCompressedBytes(uint32_t index) const;
 
   void filterRowGroups(
       const common::ScanSpec& scanSpec,

@@ -41,6 +41,16 @@ class HiveSplitReaderBase {
 
   virtual void resetFilterCaches() = 0;
 
+  virtual bool materializeDeferredColumns(
+      VectorPtr& /*output*/,
+      const BufferPtr& /*remainingIndices*/,
+      vector_size_t /*rowsRemaining*/,
+      std::vector<bool>* /*materializedChannels*/) {
+    return false;
+  }
+
+  virtual void recordDeferredBatchResult(uint64_t /*rowsSurvived*/) {}
+
   virtual int64_t estimatedRowSize() const = 0;
 
   virtual void updateRuntimeStats(

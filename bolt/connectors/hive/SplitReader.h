@@ -125,6 +125,14 @@ class SplitReader : public HiveSplitReaderBase {
 
   void resetFilterCaches() override;
 
+  bool materializeDeferredColumns(
+      VectorPtr& output,
+      const BufferPtr& remainingIndices,
+      vector_size_t rowsRemaining,
+      std::vector<bool>* materializedChannels) override;
+
+  void recordDeferredBatchResult(uint64_t rowsSurvived) override;
+
   bool emptySplit() const override;
 
   void resetSplit() override;

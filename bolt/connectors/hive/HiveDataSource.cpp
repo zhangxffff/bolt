@@ -77,6 +77,29 @@ HiveDataSource::HiveDataSource(
   }
   parquetRepDefStreamingWindowSize_ =
       queryConfig.parquetRepDefStreamingWindowSize();
+  parquetTwoPhaseIoEnabled_ = queryConfig.parquetTwoPhaseIoEnabled();
+  parquetTwoPhaseIoRemainingFilterEnabled_ =
+      queryConfig.parquetTwoPhaseIoRemainingFilterEnabled();
+  parquetTwoPhaseIoMinDeferredBytesRatio_ =
+      queryConfig.parquetTwoPhaseIoMinDeferredBytesRatio();
+  parquetTwoPhaseIoMinFilterRate_ = queryConfig.parquetTwoPhaseIoMinFilterRate();
+  parquetTwoPhaseIoProbeRowGroups_ =
+      queryConfig.parquetTwoPhaseIoProbeRowGroups();
+  parquetTwoPhaseIoFallbackConsecutiveRowGroups_ =
+      queryConfig.parquetTwoPhaseIoFallbackConsecutiveRowGroups();
+  if (parquetTwoPhaseIoEnabled_) {
+    twoPhaseIoController_ =
+        std::make_shared<dwio::common::TwoPhaseIoController>();
+    twoPhaseIoController_->enabled = true;
+    twoPhaseIoController_->remainingFilterEnabled =
+        parquetTwoPhaseIoRemainingFilterEnabled_;
+    twoPhaseIoController_->minDeferredBytesRatio =
+        parquetTwoPhaseIoMinDeferredBytesRatio_;
+    twoPhaseIoController_->minFilterRate = parquetTwoPhaseIoMinFilterRate_;
+    twoPhaseIoController_->probeRowGroups = parquetTwoPhaseIoProbeRowGroups_;
+    twoPhaseIoController_->fallbackConsecutiveRowGroups =
+        parquetTwoPhaseIoFallbackConsecutiveRowGroups_;
+  }
   for (const auto& key : HiveConfig::hms_session_key) {
     std::optional<std::string> value = queryConfig.get<std::string>(key);
     if (value.has_value()) {
@@ -169,6 +192,7 @@ HiveDataSource::HiveDataSource(
       columnNames[readerRowNames[i]] = i;
     }
     for (auto& input : remainingFilterExpr->distinctFields()) {
+      remainingFilterColumns_.insert(input->field());
       auto it = columnNames.find(input->field());
       if (it != columnNames.end()) {
         multiReferencedFields_.push_back(it->second);
@@ -188,6 +212,7 @@ HiveDataSource::HiveDataSource(
     }
     for (auto& subfield : remainingFilterSubfields) {
       auto& name = getColumnName(subfield);
+      remainingFilterColumns_.insert(name);
       auto it = subfields.find(name);
       if (it != subfields.end()) {
         // Only subfields of the column are projected out.
@@ -230,6 +255,14 @@ HiveDataSource::HiveDataSource(
       expressionEvaluator_,
       runtimeStats_.get(),
       rowIndexColumns);
+  if (parquetTwoPhaseIoEnabled_ && parquetTwoPhaseIoRemainingFilterEnabled_ &&
+      !remainingFilterColumns_.empty()) {
+    for (const auto& colName : remainingFilterColumns_) {
+      if (auto* childSpec = scanSpec_->childByName(colName)) {
+        childSpec->setUsedInRemainingFilter(true);
+      }
+    }
+  }
   if (remainingFilter) {
     bool enableMapSubscriptFilter =
         queryConfig.mapSubscriptFilterPushdownEnabled();
@@ -394,6 +427,14 @@ std::unique_ptr<SplitReader> HiveDataSource::createConfiguredSplitReader(
       decodeRepDefPageCount_);
   splitReader->rowReaderOptions().setParquetRepDefStreamingWindowSize(
       parquetRepDefStreamingWindowSize_);
+  if (parquetTwoPhaseIoEnabled_ && !isPartOfPaimonSplit) {
+    splitReader->rowReaderOptions().setParquetTwoPhaseIoEnabled(true);
+    splitReader->rowReaderOptions().setParquetTwoPhaseIoHasRemainingFilter(
+        remainingFilterExprSet_ != nullptr &&
+        parquetTwoPhaseIoRemainingFilterEnabled_);
+    splitReader->rowReaderOptions().setTwoPhaseIoController(
+        twoPhaseIoController_);
+  }
   splitReader->rowReaderOptions().setParquetRepDefMemoryLimit(
       parquetRepDefMemoryLimit_);
   splitReader->rowReaderOptions().setParquetReaderImplicitCastMask(
@@ -750,11 +791,15 @@ std::optional<RowVectorPtr> HiveDataSource::next(
     // or it passes on all rows, leave this as null and let exec::wrap skip
     // wrapping the results.
     BufferPtr remainingIndices;
+    std::vector<bool> materializedDirectly;
     if (remainingFilterExprSet_) {
       rowsRemaining = evaluateRemainingFilter(rowVector);
       BOLT_CHECK_LE(rowsRemaining, rowsScanned);
       if (rowsRemaining == 0) {
         // No rows passed the remaining filter.
+        if (splitReader_) {
+          splitReader_->recordDeferredBatchResult(0);
+        }
         output_->prepareForReuse();
         return getEmptyOutput();
       }
@@ -762,6 +807,12 @@ std::optional<RowVectorPtr> HiveDataSource::next(
       if (rowsRemaining < rowVector->size()) {
         // Some, but not all rows passed the remaining filter.
         remainingIndices = filterEvalCtx_.selectedIndices;
+      }
+      if (splitReader_) {
+        materializedDirectly.assign(outputType_->size(), false);
+        splitReader_->materializeDeferredColumns(
+            output_, remainingIndices, rowsRemaining, &materializedDirectly);
+        rowVector = std::dynamic_pointer_cast<RowVector>(output_);
       }
     }
 
@@ -775,6 +826,11 @@ std::optional<RowVectorPtr> HiveDataSource::next(
     outputColumns.reserve(outputType_->size());
     for (int i = 0; i < outputType_->size(); i++) {
       auto& child = rowVector->childAt(i);
+      if (i < materializedDirectly.size() && materializedDirectly[i]) {
+        outputColumns.emplace_back(
+            retainReusableOutputLease(child, outputLease));
+        continue;
+      }
       if (remainingIndices) {
         // Disable dictionary values caching in expression eval so that we
         // don't need to reallocate the result for every batch.
@@ -891,6 +947,28 @@ std::unordered_map<std::string, RuntimeCounter> HiveDataSource::runtimeStats() {
       {"totalTimeRead>=128k",
        RuntimeCounter(
            readStats.totalTimeReads_[3], RuntimeCounter::Unit::kNanos)},
+      {"twoPhaseLazyIoEnabled",
+       RuntimeCounter(
+           twoPhaseIoController_ && twoPhaseIoController_->enabled ? 1 : 0)},
+      {"twoPhaseLazyIoFallbackCount",
+       RuntimeCounter(
+           twoPhaseIoController_
+               ? twoPhaseIoController_->twoPhaseLazyIoFallbackCount
+               : 0)},
+      {"phase2SkippedRowGroups",
+       RuntimeCounter(
+           twoPhaseIoController_
+               ? twoPhaseIoController_->phase2SkippedRowGroups
+               : 0)},
+      {"phase2LoadedRowGroups",
+       RuntimeCounter(
+           twoPhaseIoController_ ? twoPhaseIoController_->phase2LoadedRowGroups
+                                 : 0)},
+      {"phase2SkippedBytes",
+       RuntimeCounter(
+           twoPhaseIoController_ ? twoPhaseIoController_->phase2SkippedBytes
+                                 : 0,
+           RuntimeCounter::Unit::kBytes)},
   });
   return res;
 }
@@ -909,6 +987,12 @@ void HiveDataSource::setFromDataSource(
   }
   source->scanSpec_->moveAdaptationFrom(*scanSpec_);
   scanSpec_ = std::move(source->scanSpec_);
+  if (twoPhaseIoController_ && source->twoPhaseIoController_) {
+    source->twoPhaseIoController_->moveAdaptationFrom(*twoPhaseIoController_);
+    twoPhaseIoController_ = std::move(source->twoPhaseIoController_);
+  } else if (source->twoPhaseIoController_) {
+    twoPhaseIoController_ = std::move(source->twoPhaseIoController_);
+  }
   releaseSplitReader();
   splitReader_ = std::move(source->splitReader_);
   lazyLoadToken_ = std::move(source->lazyLoadToken_);

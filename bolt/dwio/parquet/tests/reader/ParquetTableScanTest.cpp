@@ -39,6 +39,8 @@
 
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/connectors/hive/HiveConfig.h"
+#include "bolt/connectors/hive/HiveConnector.h"
+#include "bolt/core/QueryConfig.h"
 #include "bolt/dwio/common/tests/utils/DataFiles.h"
 #include "bolt/dwio/parquet/RegisterParquetReader.h"
 #include "bolt/dwio/parquet/reader/ParquetReader.h"
@@ -3158,4 +3160,664 @@ TEST_F(ParquetTableScanTest, floatingPointToVarcharMetadataFilter) {
             .sum,
         1);
   }
+}
+
+TEST_F(
+    ParquetTableScanTest,
+    twoPhaseRemainingFilterSkipsFullRowGroupsAnd3WayCompare) {
+  constexpr int32_t kRowsPerRg = 128;
+  constexpr int32_t kNumRgs = 6;
+  constexpr size_t kPayloadLen = 36 * 1024; // ~4.5 MiB uncompressed per RG.
+
+  std::vector<RowVectorPtr> rgs;
+  rgs.reserve(kNumRgs);
+  for (int32_t rg = 0; rg < kNumRgs; ++rg) {
+    std::vector<int64_t> ids(kRowsPerRg);
+    std::vector<std::string> tags;
+    std::vector<std::string> payloads;
+    tags.reserve(kRowsPerRg);
+    payloads.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      ids[i] = i * 2;
+      tags.emplace_back("even");
+      payloads.emplace_back(kPayloadLen, static_cast<char>('a' + (i % 26)));
+    }
+    rgs.push_back(makeRowVector(
+        {"id", "tag", "payload"},
+        {makeFlatVector<int64_t>(ids),
+         makeFlatVector<StringView>(
+             kRowsPerRg, [&](auto row) { return StringView(tags[row]); }),
+         makeFlatVector<StringView>(kRowsPerRg, [&](auto row) {
+           return StringView(payloads[row]);
+         })}));
+  }
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload"] = false;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  writeToParquetFile(file->getPath(), rgs, writerOptions);
+
+  auto rowType =
+      ROW({"id", "tag", "payload"}, {BIGINT(), VARCHAR(), VARCHAR()});
+
+  struct ArmStats {
+    uint64_t rows{0};
+    int64_t rawBytes{0};
+    int64_t skippedRgs{0};
+    int64_t loadedRgs{0};
+    int64_t skippedBytes{0};
+    int64_t fallbacks{0};
+  };
+
+  auto runArm = [&](bool enabled, bool remFilter) {
+    core::PlanNodeId scanNodeId;
+    auto plan = PlanBuilder(pool())
+                    .tableScan(
+                        "hive_table",
+                        rowType,
+                        {},
+                        {},
+                        "(id % 2) = 1 OR tag = 'never'",
+                        rowType,
+                        false)
+                    .capturePlanNodeId(scanNodeId)
+                    .planNode();
+    std::shared_ptr<exec::Task> task;
+    auto res = AssertQueryBuilder(plan)
+                   .config(
+                       core::QueryConfig::kParquetTwoPhaseIoEnabled,
+                       enabled ? "true" : "false")
+                   .config(
+                       core::QueryConfig::
+                           kParquetTwoPhaseIoRemainingFilterEnabled,
+                       remFilter ? "true" : "false")
+                   .config(core::QueryConfig::kPreferredOutputBatchRows, "64")
+                   .config(core::QueryConfig::kMaxOutputBatchRows, "64")
+                   .split(makeSplit(file->getPath()))
+                   .copyResults(pool(), task);
+    const auto planStats = exec::toPlanStats(task->taskStats());
+    const auto& stats = planStats.at(scanNodeId);
+    auto getStat = [&](const std::string& name) -> int64_t {
+      auto it = stats.customStats.find(name);
+      return it == stats.customStats.end() ? 0 : it->second.sum;
+    };
+    ArmStats out;
+    out.rows = res->size();
+    out.rawBytes = static_cast<int64_t>(stats.rawInputBytes);
+    out.skippedRgs = getStat("phase2SkippedRowGroups");
+    out.loadedRgs = getStat("phase2LoadedRowGroups");
+    out.skippedBytes = getStat("phase2SkippedBytes");
+    out.fallbacks = getStat("twoPhaseLazyIoFallbackCount");
+    return out;
+  };
+
+  const auto origin = runArm(false, false);
+  const auto sfOnly = runArm(true, false);
+  const auto withRf = runArm(true, true);
+
+  EXPECT_EQ(origin.rows, 0);
+  EXPECT_EQ(sfOnly.rows, 0);
+  EXPECT_EQ(withRf.rows, 0);
+  EXPECT_EQ(sfOnly.skippedRgs, 0);
+  EXPECT_EQ(withRf.skippedRgs, kNumRgs);
+  EXPECT_EQ(withRf.loadedRgs, 0);
+  EXPECT_GT(withRf.skippedBytes, 0);
+  // On main (with top-level LazyVector enabled), origin also avoids loading
+  // the single unreferenced payload column when all rows are filtered out.
+  EXPECT_LE(withRf.rawBytes, origin.rawBytes);
+  EXPECT_LT(withRf.rawBytes * 4, withRf.skippedBytes);
+}
+
+TEST_F(
+    ParquetTableScanTest,
+    twoPhaseRemainingFilterCrossSkippedBatchOffsetAlignment) {
+  constexpr int32_t kRowsPerRg = 320; // 5 batches of 64 rows per RG.
+  constexpr size_t kPayloadLen = 16 * 1024; // ~5 MiB payload per RG.
+
+  auto makeRg = [&](int32_t rgIdx) {
+    std::vector<int64_t> ids(kRowsPerRg);
+    std::vector<int64_t> remOnly(kRowsPerRg);
+    std::vector<std::string> tags;
+    std::vector<std::string> payloadStrs;
+    std::vector<std::string> payloadDicts;
+    tags.reserve(kRowsPerRg);
+    payloadStrs.reserve(kRowsPerRg);
+    payloadDicts.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      ids[i] = rgIdx * 10000 + i;
+      const bool hit = (rgIdx > 0) &&
+          (i == 130 || i == 145 || i == 190 || i == 260 || i == 319);
+      remOnly[i] = hit ? 7 : (i == 0 ? 99 : 1);
+      tags.emplace_back(
+          rgIdx == 1
+              ? fmt::format("t{}", i % 3)
+              : (i == 1 ? "aa" : (i == 2 ? "zz" : fmt::format("p{}", i))));
+      payloadStrs.emplace_back(
+          kPayloadLen, static_cast<char>('a' + ((i + rgIdx) % 26)));
+      payloadDicts.emplace_back(fmt::format("dict_{}", i % 4));
+    }
+    auto nullEvery5 = [](vector_size_t row) { return row % 5 == 0; };
+    auto nullEvery3 = [](vector_size_t row) { return row % 3 == 0; };
+    auto payloadStrVec = makeFlatVector<StringView>(
+        kRowsPerRg,
+        [&](auto row) { return StringView(payloadStrs[row]); },
+        nullEvery5);
+    auto payloadDictVec = makeFlatVector<StringView>(
+        kRowsPerRg,
+        [&](auto row) { return StringView(payloadDicts[row]); },
+        nullEvery3);
+    auto arrVec = makeArrayVector<int64_t>(
+        kRowsPerRg,
+        [](auto row) { return row % 4 == 0 ? 0 : 2; },
+        [&](auto idx) { return rgIdx * 1000 + static_cast<int64_t>(idx); },
+        nullEvery5);
+    auto mapVec = makeMapVector<StringView, int64_t>(
+        kRowsPerRg,
+        [](auto row) { return row % 4 == 1 ? 0 : 2; },
+        [](auto idx) { return idx % 2 == 0 ? "k0"_sv : "k1"_sv; },
+        [&](auto idx) { return rgIdx * 100 + static_cast<int64_t>(idx); },
+        nullEvery3);
+    auto structFieldA = makeFlatVector<int64_t>(
+        kRowsPerRg, [&](auto row) { return row * 10; }, nullEvery3);
+    auto structFieldB = makeFlatVector<StringView>(
+        kRowsPerRg,
+        [&](auto row) { return StringView(payloadDicts[row]); },
+        nullEvery5);
+    auto structVec =
+        makeRowVector({"a", "b"}, {structFieldA, structFieldB}, nullEvery5);
+
+    return makeRowVector(
+        {"id",
+         "tag",
+         "rem_only",
+         "payload_str",
+         "payload_dict",
+         "payload_arr",
+         "payload_map",
+         "payload_struct"},
+        {makeFlatVector<int64_t>(ids),
+         makeFlatVector<StringView>(
+             kRowsPerRg, [&](auto row) { return StringView(tags[row]); }),
+         makeFlatVector<int64_t>(remOnly),
+         payloadStrVec,
+         payloadDictVec,
+         arrVec,
+         mapVec,
+         structVec});
+  };
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload_str"] = false;
+  writerOptions.columnEnableDictionaryMap["payload_dict"] = true;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  // RG 0 skips all 5 batches; RG 1 & 2 skip batches 0,1,3 and hit batches 2,4.
+  writeToParquetFile(
+      file->getPath(), {makeRg(0), makeRg(1), makeRg(2)}, writerOptions);
+
+  auto structType = ROW({"a", "b"}, {BIGINT(), VARCHAR()});
+  auto scanType = ROW(
+      {"id",
+       "tag",
+       "rem_only",
+       "payload_str",
+       "payload_dict",
+       "payload_arr",
+       "payload_map",
+       "payload_struct"},
+      {BIGINT(),
+       VARCHAR(),
+       BIGINT(),
+       VARCHAR(),
+       VARCHAR(),
+       ARRAY(BIGINT()),
+       MAP(VARCHAR(), BIGINT()),
+       structType});
+  auto outputType = ROW(
+      {"id",
+       "tag",
+       "payload_str",
+       "payload_dict",
+       "payload_arr",
+       "payload_map",
+       "payload_struct"},
+      {BIGINT(),
+       VARCHAR(),
+       VARCHAR(),
+       VARCHAR(),
+       ARRAY(BIGINT()),
+       MAP(VARCHAR(), BIGINT()),
+       structType});
+
+  auto run = [&](bool enabled, int32_t reusableOutputCount = 0) {
+    core::PlanNodeId scanNodeId;
+    auto plan = PlanBuilder(pool())
+                    .tableScan(
+                        "hive_table",
+                        outputType,
+                        {},
+                        {"id >= 0"},
+                        "rem_only = 7 OR tag = 'never'",
+                        scanType,
+                        false)
+                    .capturePlanNodeId(scanNodeId)
+                    .planNode();
+    std::shared_ptr<exec::Task> task;
+    AssertQueryBuilder builder(plan);
+    builder
+        .config(
+            core::QueryConfig::kParquetTwoPhaseIoEnabled,
+            enabled ? "true" : "false")
+        .config(
+            core::QueryConfig::kParquetTwoPhaseIoRemainingFilterEnabled,
+            "true")
+        .config(core::QueryConfig::kPreferredOutputBatchRows, "64")
+        .config(core::QueryConfig::kMaxOutputBatchRows, "64");
+    if (reusableOutputCount > 0) {
+      builder.config(
+          core::QueryConfig::kTableScanReusableOutputCount,
+          std::to_string(reusableOutputCount));
+    }
+    auto res =
+        builder.split(makeSplit(file->getPath())).copyResults(pool(), task);
+    auto customStats =
+        exec::toPlanStats(task->taskStats()).at(scanNodeId).customStats;
+    return std::make_pair(res, customStats);
+  };
+
+  auto off = run(false);
+  auto on = run(true);
+  auto onReusable = run(true, 2);
+  EXPECT_EQ(off.first->size(), 10);
+  EXPECT_TRUE(assertEqualResults({off.first}, {on.first}));
+  EXPECT_TRUE(assertEqualResults({off.first}, {onReusable.first}));
+  EXPECT_EQ(on.second.at("phase2SkippedRowGroups").sum, 1);
+  EXPECT_EQ(on.second.at("phase2LoadedRowGroups").sum, 2);
+  EXPECT_GT(on.second.at("phase2SkippedBytes").sum, 0);
+  EXPECT_EQ(onReusable.second.at("phase2SkippedRowGroups").sum, 1);
+  EXPECT_EQ(onReusable.second.at("phase2LoadedRowGroups").sum, 2);
+  EXPECT_GT(onReusable.second.at("phase2SkippedBytes").sum, 0);
+}
+
+TEST_F(ParquetTableScanTest, twoPhaseRemainingFilterComplexTypes) {
+  constexpr int32_t kRowsPerRg = 128;
+  constexpr size_t kPayloadLen = 36 * 1024;
+  auto makeRg = [&](bool hasMatch) {
+    std::vector<std::string> payloads;
+    payloads.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      payloads.emplace_back(kPayloadLen, static_cast<char>('A' + (i % 26)));
+    }
+    auto mapVec = makeMapVector<StringView, StringView>(
+        kRowsPerRg,
+        [](auto row) { return row % 4 == 0 ? 0 : 1; },
+        [](auto) { return "k"_sv; },
+        [&](auto idx) {
+          return hasMatch ? "v"_sv : (idx == 1 ? "z"_sv : "a"_sv);
+        },
+        [](auto row) { return row % 7 == 0; });
+    auto arrVec = makeArrayVector<int64_t>(
+        kRowsPerRg,
+        [&](auto row) { return (hasMatch && row % 16 == 5) ? 2 : 0; },
+        [](auto idx) { return static_cast<int64_t>(idx); },
+        [](auto row) { return row % 9 == 0; });
+    auto sField = makeFlatVector<int64_t>(kRowsPerRg, [&](auto row) {
+      return hasMatch ? row : (row == 0 ? 20 : 1);
+    });
+    auto structVec = makeRowVector({"f"}, {sField});
+    return makeRowVector(
+        {"m", "arr", "s", "payload"},
+        {mapVec,
+         arrVec,
+         structVec,
+         makeFlatVector<StringView>(kRowsPerRg, [&](auto row) {
+           return StringView(payloads[row]);
+         })});
+  };
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload"] = false;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  writeToParquetFile(
+      file->getPath(),
+      {makeRg(false), makeRg(true), makeRg(false)},
+      writerOptions);
+
+  auto rowType = ROW(
+      {"m", "arr", "s", "payload"},
+      {MAP(VARCHAR(), VARCHAR()),
+       ARRAY(BIGINT()),
+       ROW({"f"}, {BIGINT()}),
+       VARCHAR()});
+  const std::string filter =
+      "m['k'] = 'v' AND cardinality(arr) > 0 AND s.f > 10";
+
+  auto run = [&](bool enabled) {
+    core::PlanNodeId scanNodeId;
+    auto plan = PlanBuilder(pool())
+                    .tableScan(
+                        "hive_table", rowType, {}, {}, filter, rowType, false)
+                    .capturePlanNodeId(scanNodeId)
+                    .planNode();
+    std::shared_ptr<exec::Task> task;
+    auto res = AssertQueryBuilder(plan)
+                   .config(
+                       core::QueryConfig::kParquetTwoPhaseIoEnabled,
+                       enabled ? "true" : "false")
+                   .config(
+                       core::QueryConfig::
+                           kParquetTwoPhaseIoRemainingFilterEnabled,
+                       "true")
+                   .config(core::QueryConfig::kPreferredOutputBatchRows, "64")
+                   .config(core::QueryConfig::kMaxOutputBatchRows, "64")
+                   .split(makeSplit(file->getPath()))
+                   .copyResults(pool(), task);
+    auto customStats =
+        exec::toPlanStats(task->taskStats()).at(scanNodeId).customStats;
+    return std::make_pair(res, customStats);
+  };
+
+  auto off = run(false);
+  auto on = run(true);
+  EXPECT_GT(off.first->size(), 0);
+  EXPECT_TRUE(assertEqualResults({off.first}, {on.first}));
+  EXPECT_EQ(on.second.at("phase2SkippedRowGroups").sum, 2);
+  EXPECT_EQ(on.second.at("phase2LoadedRowGroups").sum, 1);
+}
+
+TEST_F(ParquetTableScanTest, twoPhaseAdaptiveFallbackOnLowFilterRate) {
+  constexpr int32_t kRowsPerRg = 128;
+  constexpr int32_t kNumRgs = 6;
+  constexpr size_t kPayloadLen = 36 * 1024;
+  std::vector<RowVectorPtr> rgs;
+  rgs.reserve(kNumRgs);
+  for (int32_t rg = 0; rg < kNumRgs; ++rg) {
+    std::vector<int64_t> ids(kRowsPerRg);
+    std::vector<std::string> tags;
+    std::vector<std::string> payloads;
+    tags.reserve(kRowsPerRg);
+    payloads.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      ids[i] = i;
+      tags.emplace_back(i % 10 == 0 ? "drop" : "keep");
+      payloads.emplace_back(kPayloadLen, static_cast<char>('a' + (i % 26)));
+    }
+    rgs.push_back(makeRowVector(
+        {"id", "tag", "payload"},
+        {makeFlatVector<int64_t>(ids),
+         makeFlatVector<StringView>(
+             kRowsPerRg, [&](auto row) { return StringView(tags[row]); }),
+         makeFlatVector<StringView>(kRowsPerRg, [&](auto row) {
+           return StringView(payloads[row]);
+         })}));
+  }
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload"] = false;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  writeToParquetFile(file->getPath(), rgs, writerOptions);
+
+  auto rowType =
+      ROW({"id", "tag", "payload"}, {BIGINT(), VARCHAR(), VARCHAR()});
+  auto run = [&](bool enabled) {
+    core::PlanNodeId scanNodeId;
+    auto plan = PlanBuilder(pool())
+                    .tableScan(
+                        "hive_table",
+                        rowType,
+                        {},
+                        {},
+                        "id >= 0 AND tag = 'keep'",
+                        rowType,
+                        false)
+                    .capturePlanNodeId(scanNodeId)
+                    .planNode();
+    std::shared_ptr<exec::Task> task;
+    auto res = AssertQueryBuilder(plan)
+                   .config(
+                       core::QueryConfig::kParquetTwoPhaseIoEnabled,
+                       enabled ? "true" : "false")
+                   .config(
+                       core::QueryConfig::
+                           kParquetTwoPhaseIoRemainingFilterEnabled,
+                       "true")
+                   .config(core::QueryConfig::kPreferredOutputBatchRows, "64")
+                   .config(core::QueryConfig::kMaxOutputBatchRows, "64")
+                   .split(makeSplit(file->getPath()))
+                   .copyResults(pool(), task);
+    auto customStats =
+        exec::toPlanStats(task->taskStats()).at(scanNodeId).customStats;
+    return std::make_pair(res, customStats);
+  };
+
+  auto off = run(false);
+  auto on = run(true);
+  EXPECT_TRUE(assertEqualResults({off.first}, {on.first}));
+  EXPECT_EQ(on.second.at("twoPhaseLazyIoFallbackCount").sum, 1);
+  // With default prefetchRowGroups=1, RG 2 is already prefetched in two-phase
+  // mode before RG 1 completes and triggers fallback; RG 3..5 run single-phase.
+  EXPECT_EQ(on.second.at("phase2LoadedRowGroups").sum, 3);
+  EXPECT_EQ(on.second.at("phase2SkippedRowGroups").sum, 0);
+}
+
+TEST_F(ParquetTableScanTest, twoPhaseAddDynamicFilterPromotesPhase2Column) {
+  constexpr int32_t kRowsPerRg = 128;
+  constexpr size_t kPayloadLen = 36 * 1024;
+  auto makeRg = [&](int32_t rgIdx) {
+    std::vector<int64_t> ids(kRowsPerRg);
+    std::vector<int64_t> metrics(kRowsPerRg);
+    std::vector<std::string> payloads;
+    payloads.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      ids[i] = rgIdx * 1000 + i;
+      metrics[i] = i;
+      payloads.emplace_back(kPayloadLen, static_cast<char>('a' + (i % 26)));
+    }
+    return makeRowVector(
+        {"id", "metric", "payload"},
+        {makeFlatVector<int64_t>(ids),
+         makeFlatVector<int64_t>(metrics),
+         makeFlatVector<StringView>(kRowsPerRg, [&](auto row) {
+           return StringView(payloads[row]);
+         })});
+  };
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload"] = false;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  writeToParquetFile(
+      file->getPath(), {makeRg(0), makeRg(1), makeRg(2)}, writerOptions);
+
+  auto rowType =
+      ROW({"id", "metric", "payload"}, {BIGINT(), BIGINT(), VARCHAR()});
+  std::unordered_map<std::string, std::shared_ptr<connector::ColumnHandle>>
+      columnHandles;
+  for (size_t i = 0; i < rowType->size(); ++i) {
+    columnHandles[rowType->nameOf(i)] =
+        regularColumn(rowType->nameOf(i), rowType->childAt(i));
+  }
+  auto runScan = [&](bool twoPhase) {
+    connector::hive::SubfieldFilters subfieldFilters;
+    subfieldFilters.emplace(
+        common::Subfield("id"),
+        std::make_unique<common::BigintRange>(64, 10000, false));
+    auto tableHandle = makeTableHandle(std::move(subfieldFilters), nullptr);
+    std::unordered_map<std::string, std::string> cfgMap{
+        {core::QueryConfig::kParquetTwoPhaseIoEnabled,
+         twoPhase ? "true" : "false"},
+        {core::QueryConfig::kParquetTwoPhaseIoRemainingFilterEnabled, "true"}};
+    auto queryCtx =
+        core::QueryCtx::create(nullptr, core::QueryConfig(std::move(cfgMap)));
+    auto connQueryCtx = std::make_shared<connector::ConnectorQueryCtx>(
+        pool(),
+        pool(),
+        queryCtx->connectorSessionProperties(exec::test::kHiveConnectorId),
+        nullptr,
+        nullptr,
+        std::make_unique<exec::SimpleExpressionEvaluator>(
+            queryCtx.get(), pool()),
+        nullptr,
+        "dyn-filter-query",
+        "dyn-filter-task",
+        "dyn-filter-node",
+        0);
+    auto connector = connector::getConnector(exec::test::kHiveConnectorId);
+    auto ds = connector->createDataSource(
+        rowType,
+        tableHandle,
+        columnHandles,
+        connQueryCtx,
+        queryCtx->queryConfig());
+    ds->addSplit(makeSplit(file->getPath()));
+
+    std::vector<RowVectorPtr> batches;
+    bool injected = false;
+    ContinueFuture future;
+    while (true) {
+      auto maybeBatch = ds->next(64, future);
+      EXPECT_TRUE(maybeBatch.has_value());
+      if (!maybeBatch.has_value()) {
+        break;
+      }
+      auto batch = std::move(*maybeBatch);
+      if (batch == nullptr) {
+        break;
+      }
+      if (batch->size() > 0) {
+        auto copy = std::dynamic_pointer_cast<RowVector>(
+            BaseVector::create(rowType, batch->size(), pool()));
+        copy->copy(batch.get(), 0, 0, batch->size());
+        batches.push_back(std::move(copy));
+      }
+      // After reading the first batch of RG 0 (0..63 filtered out by id >= 64,
+      // keeping Phase 2 unloaded), promote 'metric' (channel 1) from Phase 2
+      // to Phase 1 mid-RowGroup!
+      if (!injected) {
+        ds->addDynamicFilter(
+            1, std::make_shared<common::BigintRange>(50, 99, false));
+        injected = true;
+      }
+    }
+    EXPECT_EQ(
+        ds->runtimeStats().at("twoPhaseLazyIoEnabled").value,
+        twoPhase ? 1 : 0);
+    return batches;
+  };
+
+  auto off = runScan(false);
+  auto on = runScan(true);
+  ASSERT_GT(off.size(), 0);
+  EXPECT_TRUE(assertEqualResults(off, on));
+}
+
+TEST_F(
+    ParquetTableScanTest,
+    twoPhaseDisabledNoFilterOrAllFilteredUsesSinglePhase) {
+  constexpr int32_t kRowsPerRg = 64;
+  constexpr int32_t kNumRgs = 3;
+  constexpr size_t kPayloadLen = 16 * 1024;
+  std::vector<RowVectorPtr> rgs;
+  rgs.reserve(kNumRgs);
+  for (int32_t rg = 0; rg < kNumRgs; ++rg) {
+    std::vector<int64_t> ids(kRowsPerRg);
+    std::vector<std::string> tags;
+    std::vector<std::string> payloads;
+    tags.reserve(kRowsPerRg);
+    payloads.reserve(kRowsPerRg);
+    for (int32_t i = 0; i < kRowsPerRg; ++i) {
+      ids[i] = rg * 100 + i;
+      tags.emplace_back(i % 2 == 0 ? "even" : "odd");
+      payloads.emplace_back(kPayloadLen, static_cast<char>('a' + (i % 26)));
+    }
+    rgs.push_back(makeRowVector(
+        {"id", "tag", "payload"},
+        {makeFlatVector<int64_t>(ids),
+         makeFlatVector<StringView>(
+             kRowsPerRg, [&](auto row) { return StringView(tags[row]); }),
+         makeFlatVector<StringView>(kRowsPerRg, [&](auto row) {
+           return StringView(payloads[row]);
+         })}));
+  }
+
+  auto file = exec::test::TempFilePath::create();
+  WriterOptions writerOptions;
+  writerOptions.compression = common::CompressionKind_NONE;
+  writerOptions.columnEnableDictionaryMap["payload"] = false;
+  writerOptions.flushPolicyFactory = [kRowsPerRg] {
+    return std::make_unique<DefaultFlushPolicy>(
+        kRowsPerRg, std::numeric_limits<int64_t>::max());
+  };
+  writeToParquetFile(file->getPath(), rgs, writerOptions);
+
+  auto rowType =
+      ROW({"id", "tag", "payload"}, {BIGINT(), VARCHAR(), VARCHAR()});
+  auto runCase = [&](bool enabled,
+                     const std::vector<std::string>& sf,
+                     const std::string& rf) {
+    core::PlanNodeId scanNodeId;
+    auto plan = PlanBuilder(pool())
+                    .tableScan("hive_table", rowType, {}, sf, rf, rowType, false)
+                    .capturePlanNodeId(scanNodeId)
+                    .planNode();
+    std::shared_ptr<exec::Task> task;
+    auto res = AssertQueryBuilder(plan)
+                   .config(
+                       core::QueryConfig::kParquetTwoPhaseIoEnabled,
+                       enabled ? "true" : "false")
+                   .config(
+                       core::QueryConfig::
+                           kParquetTwoPhaseIoRemainingFilterEnabled,
+                       "true")
+                   .split(makeSplit(file->getPath()))
+                   .copyResults(pool(), task);
+    auto customStats =
+        exec::toPlanStats(task->taskStats()).at(scanNodeId).customStats;
+    return std::make_pair(res, customStats);
+  };
+
+  // (a) Switch disabled with remainingFilter.
+  auto disabled = runCase(false, {}, "(id % 2) = 0 AND tag = 'even'");
+  EXPECT_EQ(disabled.second.at("twoPhaseLazyIoEnabled").sum, 0);
+  EXPECT_EQ(disabled.second.at("phase2SkippedRowGroups").sum, 0);
+  EXPECT_EQ(disabled.second.at("phase2LoadedRowGroups").sum, 0);
+
+  // (b) Enabled with no filter at all.
+  auto noFilterOff = runCase(false, {}, "");
+  auto noFilterOn = runCase(true, {}, "");
+  EXPECT_TRUE(assertEqualResults({noFilterOff.first}, {noFilterOn.first}));
+  EXPECT_EQ(noFilterOn.second.at("phase2SkippedRowGroups").sum, 0);
+  EXPECT_EQ(noFilterOn.second.at("phase2LoadedRowGroups").sum, 0);
+
+  // (c) Enabled with all projected columns referenced in filters.
+  auto allFiltOff =
+      runCase(false, {"id >= 0"}, "tag = 'even' AND payload <> ''");
+  auto allFiltOn =
+      runCase(true, {"id >= 0"}, "tag = 'even' AND payload <> ''");
+  EXPECT_TRUE(assertEqualResults({allFiltOff.first}, {allFiltOn.first}));
+  EXPECT_EQ(allFiltOn.second.at("phase2SkippedRowGroups").sum, 0);
+  EXPECT_EQ(allFiltOn.second.at("phase2LoadedRowGroups").sum, 0);
 }

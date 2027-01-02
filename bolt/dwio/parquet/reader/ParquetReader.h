@@ -81,6 +81,14 @@ class ParquetRowReader : public dwio::common::RowReader {
 
   void resetFilterCaches() override;
 
+  bool materializeDeferredColumns(
+      VectorPtr& output,
+      const BufferPtr& remainingIndices,
+      vector_size_t rowsRemaining,
+      std::vector<bool>* materializedChannels) override;
+
+  void recordDeferredBatchResult(uint64_t rowsSurvived) override;
+
   std::optional<size_t> estimatedRowSize() const override;
 
   bool allPrefetchIssued() const override {

@@ -118,6 +118,78 @@ struct TableParameter {
   static constexpr const char* kSkipHeaderLineCount = "skip.header.line.count";
 };
 
+/// Task/DataSource-level controller for intra-scan two-phase coalesced lazy
+/// Parquet I/O. Single-threaded within one HiveDataSource task instance.
+struct TwoPhaseIoController {
+  bool enabled{false};
+  bool remainingFilterEnabled{true};
+  double minDeferredBytesRatio{0.5};
+  double minFilterRate{0.85};
+  uint32_t probeRowGroups{2};
+  uint32_t fallbackConsecutiveRowGroups{2};
+
+  // Adaptive state.
+  bool fallbackToEager{false};
+  uint32_t observedRowGroups{0};
+  uint32_t consecutiveLowFilterLoadedRowGroups{0};
+
+  // Cumulative observability counters.
+  uint64_t twoPhaseLazyIoFallbackCount{0};
+  uint64_t phase2SkippedRowGroups{0};
+  uint64_t phase2LoadedRowGroups{0};
+  uint64_t phase2SkippedBytes{0};
+
+  bool shouldUseTwoPhase(uint64_t phase1Bytes, uint64_t phase2Bytes) const {
+    const uint64_t totalBytes = phase1Bytes + phase2Bytes;
+    if (!enabled || fallbackToEager || phase2Bytes == 0 || totalBytes == 0) {
+      return false;
+    }
+    return static_cast<double>(phase2Bytes) >=
+        minDeferredBytesRatio * static_cast<double>(totalBytes);
+  }
+
+  void recordRowGroupCompleted(
+      bool phase2Loaded,
+      uint64_t phase2Bytes,
+      uint64_t rowsScanned,
+      uint64_t rowsSurvived) {
+    ++observedRowGroups;
+    if (!phase2Loaded) {
+      ++phase2SkippedRowGroups;
+      phase2SkippedBytes += phase2Bytes;
+      consecutiveLowFilterLoadedRowGroups = 0;
+      return;
+    }
+    ++phase2LoadedRowGroups;
+    const double filterRate = rowsScanned > 0
+        ? 1.0 -
+            (static_cast<double>(rowsSurvived) /
+             static_cast<double>(rowsScanned))
+        : 0.0;
+    if (filterRate < minFilterRate) {
+      ++consecutiveLowFilterLoadedRowGroups;
+    } else {
+      consecutiveLowFilterLoadedRowGroups = 0;
+    }
+    if (!fallbackToEager && observedRowGroups >= probeRowGroups &&
+        consecutiveLowFilterLoadedRowGroups >= fallbackConsecutiveRowGroups) {
+      fallbackToEager = true;
+      ++twoPhaseLazyIoFallbackCount;
+    }
+  }
+
+  void moveAdaptationFrom(const TwoPhaseIoController& other) {
+    fallbackToEager = other.fallbackToEager;
+    observedRowGroups = other.observedRowGroups;
+    consecutiveLowFilterLoadedRowGroups =
+        other.consecutiveLowFilterLoadedRowGroups;
+    twoPhaseLazyIoFallbackCount += other.twoPhaseLazyIoFallbackCount;
+    phase2SkippedRowGroups += other.phase2SkippedRowGroups;
+    phase2LoadedRowGroups += other.phase2LoadedRowGroups;
+    phase2SkippedBytes += other.phase2SkippedBytes;
+  }
+};
+
 struct RowNumberColumnInfo {
   column_index_t insertPosition;
   std::string name;
@@ -189,6 +261,9 @@ class RowReaderOptions {
   // Number of levels per Parquet rep/def streaming window. Zero disables
   // streaming and uses the legacy preload path.
   int32_t parquetRepDefStreamingWindowSize_{2 * 1024};
+  bool parquetTwoPhaseIoEnabled_{false};
+  bool parquetTwoPhaseIoHasRemainingFilter_{false};
+  std::shared_ptr<TwoPhaseIoController> twoPhaseIoController_;
   bool useColumnNamesForColumnMapping_{false};
 
   // Hard upper bound on the in-memory bytes a single batch is allowed to
@@ -528,6 +603,31 @@ class RowReaderOptions {
     return parquetRepDefStreamingWindowSize_;
   }
 
+  void setParquetTwoPhaseIoEnabled(bool enabled) {
+    parquetTwoPhaseIoEnabled_ = enabled;
+  }
+
+  bool getParquetTwoPhaseIoEnabled() const {
+    return parquetTwoPhaseIoEnabled_;
+  }
+
+  void setParquetTwoPhaseIoHasRemainingFilter(bool hasRemainingFilter) {
+    parquetTwoPhaseIoHasRemainingFilter_ = hasRemainingFilter;
+  }
+
+  bool getParquetTwoPhaseIoHasRemainingFilter() const {
+    return parquetTwoPhaseIoHasRemainingFilter_;
+  }
+
+  void setTwoPhaseIoController(
+      std::shared_ptr<TwoPhaseIoController> controller) {
+    twoPhaseIoController_ = std::move(controller);
+  }
+
+  const std::shared_ptr<TwoPhaseIoController>& getTwoPhaseIoController() const {
+    return twoPhaseIoController_;
+  }
+
   RowReaderOptions& setUseColumnNamesForColumnMapping(bool flag) {
     useColumnNamesForColumnMapping_ = flag;
     return *this;
@@ -602,6 +702,9 @@ class RowReaderOptions {
     ss << "parquetRepDefMemoryLimit_=" << parquetRepDefMemoryLimit_ << ", ";
     ss << "parquetRepDefStreamingWindowSize_="
        << parquetRepDefStreamingWindowSize_ << ", ";
+    ss << "parquetTwoPhaseIoEnabled_=" << parquetTwoPhaseIoEnabled_ << ", ";
+    ss << "parquetTwoPhaseIoHasRemainingFilter_="
+       << parquetTwoPhaseIoHasRemainingFilter_ << ", ";
     ss << "maxBatchBytes_=" << maxBatchBytes_ << ", ";
     ss << "useColumnNamesForColumnMapping_="
        << (useColumnNamesForColumnMapping_ ? "true" : "false");

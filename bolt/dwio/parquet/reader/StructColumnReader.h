@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include "bolt/dwio/common/Options.h"
 #include "bolt/dwio/common/SelectiveStructColumnReader.h"
 #include "bolt/dwio/parquet/arrow/LevelConversion.h"
@@ -41,6 +43,17 @@ namespace bytedance::bolt::parquet {
 enum class LevelMode;
 class PageReader;
 class ParquetParams;
+
+struct RowGroupInputs {
+  std::shared_ptr<dwio::common::BufferedInput> phase1Input;
+  std::shared_ptr<dwio::common::BufferedInput> phase2Input;
+  std::vector<dwio::common::SelectiveColumnReader*> phase1Children;
+  std::vector<dwio::common::SelectiveColumnReader*> phase2Children;
+  uint64_t phase1Bytes{0};
+  uint64_t phase2Bytes{0};
+  bool twoPhase{false};
+  bool phase2Loaded{false};
+};
 
 class StructColumnReader : public dwio::common::SelectiveStructColumnReader {
  public:
@@ -59,12 +72,54 @@ class StructColumnReader : public dwio::common::SelectiveStructColumnReader {
 
   void releaseRowGroupReader();
 
-  /// Creates the streams for 'rowGroup'. Checks whether row 'rowGroup'
-  /// has been buffered in 'input'. If true, return the input. Or else creates
-  /// the streams in a new input and loads.
-  std::shared_ptr<dwio::common::BufferedInput> loadRowGroup(
+  /// Creates the streams for 'rowGroup'. When intra-scan two-phase I/O is
+  /// active and the row group passes eligibility thresholds, only Phase 1
+  /// columns are enqueued and loaded eagerly; Phase 2 columns are deferred
+  /// until materializeDeferredColumns() is called.
+  RowGroupInputs loadRowGroup(
       uint32_t index,
       const std::shared_ptr<dwio::common::BufferedInput>& input);
+
+  void activateRowGroup(
+      uint32_t index,
+      RowGroupInputs* rgInputs,
+      const std::shared_ptr<dwio::common::BufferedInput>& baseInput);
+
+  void finalizeActiveRowGroup(uint64_t rowsScanned, uint64_t rowsSurvived);
+
+  bool isActiveTwoPhase() const {
+    return activeTwoPhase_;
+  }
+
+  /// Reads only Phase 1 columns for the next 'numValues' rows, filling Phase 2
+  /// projected slots with zero-cost null ConstantVector placeholders.
+  void nextPhase1(
+      uint64_t numValues,
+      VectorPtr& result,
+      const dwio::common::Mutation* mutation);
+
+  /// Issues one coalesced load for all Phase 2 columns (if not yet loaded for
+  /// this row group), seeks each to the pending batch offset, and decodes only
+  /// surviving rows.
+  bool materializeDeferredColumns(
+      VectorPtr& output,
+      const BufferPtr& remainingIndices,
+      vector_size_t rowsRemaining,
+      std::vector<bool>* materializedChannels);
+
+  void clearPendingDeferredBatch() {
+    hasPendingDeferredBatch_ = false;
+    pendingPhase1Rows_.clear();
+  }
+
+  bool hasPendingDeferredBatch() const {
+    return hasPendingDeferredBatch_;
+  }
+
+  /// Checks whether a newly added dynamic filter promoted any active Phase 2
+  /// column into Phase 1. If so, loads Phase 2 immediately and switches the
+  /// active row group to single-phase.
+  bool handleDynamicFilterAdded();
 
   // No-op in Parquet. All readers switch row groups at the same time, there is
   // no on-demand skipping to a new row group.
@@ -107,7 +162,44 @@ class StructColumnReader : public dwio::common::SelectiveStructColumnReader {
 
   void enqueueRowGroup(uint32_t index, dwio::common::BufferedInput& input);
 
+  static void enqueueChildSubtree(
+      dwio::common::SelectiveColumnReader* child,
+      uint32_t index,
+      dwio::common::BufferedInput& input);
+
+  bool isRootStruct() const;
+
+  bool isPhase1Child(const dwio::common::SelectiveColumnReader* child) const;
+
+  void ensurePhase2Loaded();
+
+  void getValuesPhase1(const RowSet& rows, VectorPtr* result);
+
   bool isRowGroupBuffered(uint32_t index, dwio::common::BufferedInput& input);
+
+  bool twoPhaseIoEnabled_{false};
+  std::shared_ptr<dwio::common::TwoPhaseIoController> twoPhaseIoController_;
+
+  // Active row group state (root struct only).
+  uint32_t activeRowGroupIndex_{0};
+  RowGroupInputs* activeRowGroupInputs_{nullptr};
+  std::shared_ptr<dwio::common::BufferedInput> baseInput_;
+  std::vector<dwio::common::SelectiveColumnReader*> activePhase1Children_;
+  std::vector<dwio::common::SelectiveColumnReader*> activePhase2Children_;
+  std::unordered_set<const dwio::common::SelectiveColumnReader*>
+      activePhase2Set_;
+  uint64_t activePhase2Bytes_{0};
+  bool activeTwoPhase_{false};
+  bool activeRowGroupWasTwoPhase_{false};
+  bool activePhase2Loaded_{false};
+  bool activeRowGroupOpen_{false};
+
+  // Pending batch metadata between nextPhase1() and
+  // materializeDeferredColumns() / recordDeferredBatchResult().
+  int64_t pendingBatchOffset_{0};
+  std::vector<vector_size_t> pendingPhase1Rows_;
+  std::vector<vector_size_t> finalDeferredRows_;
+  bool hasPendingDeferredBatch_{false};
 
   // Leaf column reader used for getting nullability information for
   // 'this'. This is nullptr for the root of a table.

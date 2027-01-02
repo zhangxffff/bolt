@@ -1552,5 +1552,74 @@ TEST_F(HiveConnectorTest, copyLazyLoadTokenOptions) {
   }
 }
 
+TEST_F(HiveConnectorTest, twoPhaseIoControllerAndScanSpecOptions) {
+  using Ctrl = dwio::common::TwoPhaseIoController;
+  Ctrl ctrl;
+  ctrl.enabled = true;
+  ctrl.remainingFilterEnabled = true;
+  ctrl.minDeferredBytesRatio = 0.5;
+  ctrl.minFilterRate = 0.85;
+  ctrl.probeRowGroups = 2;
+  ctrl.fallbackConsecutiveRowGroups = 2;
+
+  // Deferred byte ratio gating.
+  EXPECT_FALSE(ctrl.shouldUseTwoPhase(6, 4));
+  EXPECT_TRUE(ctrl.shouldUseTwoPhase(5, 5));
+  EXPECT_TRUE(ctrl.shouldUseTwoPhase(1, 9));
+  EXPECT_FALSE(ctrl.shouldUseTwoPhase(10, 0));
+
+  // Skipped RG increments counters and resets consecutive low-filter count.
+  ctrl.recordRowGroupCompleted(false, 1000, 128, 0);
+  EXPECT_EQ(ctrl.phase2SkippedRowGroups, 1);
+  EXPECT_EQ(ctrl.phase2SkippedBytes, 1000);
+  EXPECT_EQ(ctrl.phase2LoadedRowGroups, 0);
+  EXPECT_FALSE(ctrl.fallbackToEager);
+
+  // High-filter loaded RG (90% filtered >= 85%) does not trigger fallback.
+  ctrl.recordRowGroupCompleted(true, 1000, 100, 10);
+  EXPECT_EQ(ctrl.phase2LoadedRowGroups, 1);
+  EXPECT_EQ(ctrl.consecutiveLowFilterLoadedRowGroups, 0);
+  EXPECT_FALSE(ctrl.fallbackToEager);
+
+  // Two consecutive low-filter loaded RGs trigger fallback to eager.
+  ctrl.recordRowGroupCompleted(true, 1000, 100, 80);
+  EXPECT_FALSE(ctrl.fallbackToEager);
+  ctrl.recordRowGroupCompleted(true, 1000, 100, 90);
+  EXPECT_TRUE(ctrl.fallbackToEager);
+  EXPECT_EQ(ctrl.twoPhaseLazyIoFallbackCount, 1);
+  EXPECT_FALSE(ctrl.shouldUseTwoPhase(1, 99));
+
+  // moveAdaptationFrom preserves state and accumulates counters.
+  Ctrl merged;
+  merged.enabled = true;
+  merged.phase2SkippedRowGroups = 3;
+  merged.phase2SkippedBytes = 500;
+  merged.moveAdaptationFrom(ctrl);
+  EXPECT_TRUE(merged.fallbackToEager);
+  EXPECT_EQ(merged.observedRowGroups, ctrl.observedRowGroups);
+  EXPECT_EQ(merged.phase2SkippedRowGroups, 4);
+  EXPECT_EQ(merged.phase2SkippedBytes, 1500);
+  EXPECT_EQ(merged.phase2LoadedRowGroups, 3);
+  EXPECT_EQ(merged.twoPhaseLazyIoFallbackCount, 1);
+
+  // ScanSpec copy preserves usedInRemainingFilter_.
+  common::ScanSpec spec("c0");
+  EXPECT_FALSE(spec.usedInRemainingFilter());
+  spec.setUsedInRemainingFilter(true);
+  common::ScanSpec copiedSpec(spec);
+  EXPECT_TRUE(copiedSpec.usedInRemainingFilter());
+
+  // RowReaderOptions copy preserves two-phase options.
+  auto ctrlPtr = std::make_shared<Ctrl>(merged);
+  dwio::common::RowReaderOptions opts;
+  opts.setParquetTwoPhaseIoEnabled(true);
+  opts.setParquetTwoPhaseIoHasRemainingFilter(true);
+  opts.setTwoPhaseIoController(ctrlPtr);
+  dwio::common::RowReaderOptions copiedOpts(opts);
+  EXPECT_TRUE(copiedOpts.getParquetTwoPhaseIoEnabled());
+  EXPECT_TRUE(copiedOpts.getParquetTwoPhaseIoHasRemainingFilter());
+  EXPECT_EQ(copiedOpts.getTwoPhaseIoController(), ctrlPtr);
+}
+
 } // namespace
 } // namespace bytedance::bolt::connector::hive

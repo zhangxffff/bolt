@@ -264,6 +264,16 @@ class ReaderBase {
   /// the data still exists in the buffered inputs.
   bool isRowGroupBuffered(int32_t rowGroupIndex) const;
 
+  RowGroupInputs* mutableRowGroupInputsFor(uint32_t rowGroupIndex);
+
+  const std::shared_ptr<dwio::common::BufferedInput>& bufferedInputPtr() const {
+    return input_;
+  }
+
+  void erasePrefetchedRowGroups(
+      const std::vector<uint32_t>& rowGroupIds,
+      uint32_t fromIdx);
+
   static std::shared_ptr<const dwio::common::TypeWithId> createTypeWithId(
       const std::shared_ptr<const dwio::common::TypeWithId>& inputType,
       const RowTypePtr& rowTypePtr,
@@ -320,9 +330,8 @@ class ReaderBase {
   std::unordered_map<std::string, thrift::ConvertedType::type>
       convertedTypesByPath_;
 
-  // Map from row group index to pre-created loading BufferedInput.
-  std::unordered_map<uint32_t, std::shared_ptr<dwio::common::BufferedInput>>
-      inputs_;
+  // Map from row group index to pre-created loading BufferedInput(s).
+  std::unordered_map<uint32_t, RowGroupInputs> inputs_;
 
   std::shared_ptr<::parquet::encryption::CryptoFactory> cryptoFactory_;
 
@@ -1375,7 +1384,7 @@ void ReaderBase::scheduleRowGroups(
     const std::vector<uint32_t>& rowGroupIds,
     int32_t currentGroup,
     StructColumnReader& reader) {
-  // clear old RowGroup
+  // clear old RowGroup (releases both phase1Input and phase2Input)
   if (currentGroup >= 1) {
     inputs_.erase(rowGroupIds[currentGroup - 1]);
     reader.releaseRowGroupReader();
@@ -1386,8 +1395,27 @@ void ReaderBase::scheduleRowGroups(
       static_cast<int64_t>(rowGroupIds.size() - currentGroup));
   for (auto i = 0; i < numRowGroupsToLoad; i++) {
     auto thisGroup = rowGroupIds[currentGroup + i];
-    if (!inputs_[thisGroup]) {
+    if (!inputs_[thisGroup].phase1Input) {
       inputs_[thisGroup] = reader.loadRowGroup(thisGroup, input_);
+    }
+  }
+}
+
+RowGroupInputs* ReaderBase::mutableRowGroupInputsFor(uint32_t rowGroupIndex) {
+  auto it = inputs_.find(rowGroupIndex);
+  if (it == inputs_.end()) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+void ReaderBase::erasePrefetchedRowGroups(
+    const std::vector<uint32_t>& rowGroupIds,
+    uint32_t fromIdx) {
+  for (uint32_t i = fromIdx; i < rowGroupIds.size(); ++i) {
+    auto it = inputs_.find(rowGroupIds[i]);
+    if (it != inputs_.end() && it->second.twoPhase) {
+      inputs_.erase(it);
     }
   }
 }
@@ -1611,6 +1639,15 @@ class ParquetRowReader::Impl {
     if (rowGroups_.empty()) {
       return; // TODO
     }
+    const bool twoPhaseIoEnabled = options_.getParquetTwoPhaseIoEnabled() &&
+        !options_.getAppendRowNumberColumn() &&
+        !options_.getRowNumberColumnInfo().has_value();
+    auto twoPhaseController = options_.getTwoPhaseIoController();
+    if (twoPhaseIoEnabled && !twoPhaseController) {
+      twoPhaseController =
+          std::make_shared<dwio::common::TwoPhaseIoController>();
+      twoPhaseController->enabled = true;
+    }
     ParquetParams params(
         pool_,
         columnReaderStats_,
@@ -1624,7 +1661,9 @@ class ParquetRowReader::Impl {
         options_.getDecodeRepDefPageCount(),
         options_.getParquetRepDefMemoryLimit(),
         options_.getParquetRepDefStreamingWindowSize(),
-        options_.parquetReaderImplicitCastMask());
+        options_.parquetReaderImplicitCastMask(),
+        twoPhaseIoEnabled,
+        std::move(twoPhaseController));
 
     auto requestedTypeWithId = ReaderBase::createTypeWithId(
         dwio::common::TypeWithId::create(requestedType_),
@@ -1855,6 +1894,19 @@ class ParquetRowReader::Impl {
       }
       rowsToRead = cappedRows;
     }
+    auto& structReader = static_cast<StructColumnReader&>(*columnReader_);
+    if (structReader.isActiveTwoPhase()) {
+      structReader.nextPhase1(rowsToRead, result, mutation);
+      currentRowInGroup_ += rowsToRead;
+      activeRowGroupRowsScanned_ += rowsToRead;
+      if (result->size() > 0 &&
+          !options_.getParquetTwoPhaseIoHasRemainingFilter()) {
+        structReader.materializeDeferredColumns(
+            result, nullptr, result->size(), nullptr);
+        activeRowGroupRowsSurvived_ += result->size();
+      }
+      return rowsToRead;
+    }
     if (!options_.getAppendRowNumberColumn() &&
         !options_.getRowNumberColumnInfo().has_value()) {
       columnReader_->next(rowsToRead, result, mutation);
@@ -1971,6 +2023,34 @@ class ParquetRowReader::Impl {
   void resetFilterCaches() {
     validateReaderCastFilter();
     columnReader_->resetFilterCaches();
+    auto& structReader = static_cast<StructColumnReader&>(*columnReader_);
+    structReader.handleDynamicFilterAdded();
+    if (options_.getParquetTwoPhaseIoEnabled()) {
+      readerBase_->erasePrefetchedRowGroups(rowGroupIds_, nextRowGroupIdsIdx_);
+    }
+  }
+
+  bool materializeDeferredColumns(
+      VectorPtr& output,
+      const BufferPtr& remainingIndices,
+      vector_size_t rowsRemaining,
+      std::vector<bool>* materializedChannels) {
+    auto& structReader = static_cast<StructColumnReader&>(*columnReader_);
+    if (!structReader.hasPendingDeferredBatch()) {
+      return false;
+    }
+    activeRowGroupRowsSurvived_ += rowsRemaining;
+    return structReader.materializeDeferredColumns(
+        output, remainingIndices, rowsRemaining, materializedChannels);
+  }
+
+  void recordDeferredBatchResult(uint64_t rowsSurvived) {
+    auto& structReader = static_cast<StructColumnReader&>(*columnReader_);
+    if (!structReader.hasPendingDeferredBatch()) {
+      return;
+    }
+    activeRowGroupRowsSurvived_ += rowsSurvived;
+    structReader.clearPendingDeferredBatch();
   }
 
   bool isRowGroupBuffered(int32_t rowGroupIndex) const {
@@ -2056,18 +2136,28 @@ class ParquetRowReader::Impl {
   }
 
   bool advanceToNextRowGroup() {
+    auto& structReader = static_cast<StructColumnReader&>(*columnReader_);
+    if (currentRowGroupPtr_ != nullptr &&
+        currentRowInGroup_ >= rowsInCurrentRowGroup_) {
+      structReader.finalizeActiveRowGroup(
+          activeRowGroupRowsScanned_, activeRowGroupRowsSurvived_);
+    }
     if (nextRowGroupIdsIdx_ == rowGroupIds_.size()) {
       return false;
     }
 
     auto nextRowGroupIndex = rowGroupIds_[nextRowGroupIdsIdx_];
     readerBase_->scheduleRowGroups(
-        rowGroupIds_,
-        nextRowGroupIdsIdx_,
-        static_cast<StructColumnReader&>(*columnReader_));
+        rowGroupIds_, nextRowGroupIdsIdx_, structReader);
+    structReader.activateRowGroup(
+        nextRowGroupIndex,
+        readerBase_->mutableRowGroupInputsFor(nextRowGroupIndex),
+        readerBase_->bufferedInputPtr());
     currentRowGroupPtr_ = &rowGroups_[rowGroupIds_[nextRowGroupIdsIdx_]];
     rowsInCurrentRowGroup_ = currentRowGroupPtr_->num_rows;
     currentRowInGroup_ = 0;
+    activeRowGroupRowsScanned_ = 0;
+    activeRowGroupRowsSurvived_ = 0;
     nextRowGroupIdsIdx_++;
     columnReader_->seekToRowGroup(nextRowGroupIndex);
 
@@ -2117,6 +2207,8 @@ class ParquetRowReader::Impl {
   const thrift::RowGroup* FOLLY_NULLABLE currentRowGroupPtr_{nullptr};
   uint64_t rowsInCurrentRowGroup_;
   uint64_t currentRowInGroup_;
+  uint64_t activeRowGroupRowsScanned_{0};
+  uint64_t activeRowGroupRowsSurvived_{0};
 
   std::unique_ptr<dwio::common::SelectiveColumnReader> columnReader_;
 
@@ -2175,6 +2267,19 @@ void ParquetRowReader::updateRuntimeStats(
 
 void ParquetRowReader::resetFilterCaches() {
   impl_->resetFilterCaches();
+}
+
+bool ParquetRowReader::materializeDeferredColumns(
+    VectorPtr& output,
+    const BufferPtr& remainingIndices,
+    vector_size_t rowsRemaining,
+    std::vector<bool>* materializedChannels) {
+  return impl_->materializeDeferredColumns(
+      output, remainingIndices, rowsRemaining, materializedChannels);
+}
+
+void ParquetRowReader::recordDeferredBatchResult(uint64_t rowsSurvived) {
+  impl_->recordDeferredBatchResult(rowsSurvived);
 }
 
 bool ParquetRowReader::isRowGroupBuffered(int32_t rowGroupIndex) const {
